@@ -1,4 +1,18 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+export type AudioTransport = 'webrtc' | 'ws' | 'idle'
+
+interface PlayoutDelayReceiver extends RTCRtpReceiver {
+  playoutDelayHint?: number
+}
+
+type InlineAudioElement = HTMLAudioElement & {
+  playsInline?: boolean
+}
+
+const MAX_SCRIPT_QUEUE_CHUNKS = 20
+const SCRIPT_STATUS_INTERVAL_MS = 80
+const UI_BUFFER_UPDATE_INTERVAL_MS = 180
 
 const IS_IOS = (() => {
   if (typeof navigator === 'undefined') return false
@@ -7,25 +21,48 @@ const IS_IOS = (() => {
 })()
 
 export function useAudioStream(wsUrl: string) {
+  const [transport, setTransport] = useState<AudioTransport>('idle')
+  const [bufferMs, setBufferMs] = useState<number | null>(null)
+
   const audioContextRef = useRef<AudioContext | null>(null)
   const workletNodeRef = useRef<AudioWorkletNode | null>(null)
   const scriptNodeRef = useRef<ScriptProcessorNode | null>(null)
   const scriptQueueRef = useRef<{ data: Float32Array; offset: number; channels: number }[]>([])
   const scriptConfigRef = useRef<{ sampleRate: number; channels: number } | null>(null)
+  const lastScriptStatusMsRef = useRef(0)
+  const lastUiBufferUpdateMsRef = useRef(0)
+
   const wsRef = useRef<WebSocket | null>(null)
   const rtcWsRef = useRef<WebSocket | null>(null)
   const rtcPcRef = useRef<RTCPeerConnection | null>(null)
-  const rtcAudioElRef = useRef<HTMLAudioElement | null>(null)
+  const rtcAudioElRef = useRef<InlineAudioElement | null>(null)
   const rtcSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null)
   const rtcStatsTimerRef = useRef<number | null>(null)
+
   const transportRef = useRef<'webrtc' | 'ws' | null>(null)
   const isStreamingRef = useRef(false)
+  const webrtcDisabledRef = useRef(false)
+  const connectGenRef = useRef(0)
+  const connectPromiseRef = useRef<Promise<void> | null>(null)
   const audioConfigRef = useRef<{ sampleRate: number; channels: number } | null>(null)
   const lastStatusLogMsRef = useRef(0)
   const lastUnderrunsRef = useRef(0)
   const initialTargetBufferMs = IS_IOS ? 180 : 80
   const iceServersRef = useRef<RTCIceServer[] | null>(null)
   const preferredTransportRef = useRef<string | null>(null)
+
+  const updateUiBufferMs = useCallback((ms: number | null) => {
+    if (ms === null) {
+      lastUiBufferUpdateMsRef.current = 0
+      setBufferMs(null)
+      return
+    }
+    const now = performance.now()
+    if (now - lastUiBufferUpdateMsRef.current >= UI_BUFFER_UPDATE_INTERVAL_MS) {
+      lastUiBufferUpdateMsRef.current = now
+      setBufferMs(Math.round(ms))
+    }
+  }, [])
 
   const initAudioContext = useCallback(async () => {
     if (!audioContextRef.current) {
@@ -63,9 +100,9 @@ export function useAudioStream(wsUrl: string) {
       return iceServersRef.current
     }
     try {
-      const parsed = JSON.parse(raw)
+      const parsed: unknown = JSON.parse(raw)
       if (Array.isArray(parsed)) {
-        iceServersRef.current = parsed
+        iceServersRef.current = parsed as RTCIceServer[]
       } else {
         iceServersRef.current = []
       }
@@ -91,45 +128,56 @@ export function useAudioStream(wsUrl: string) {
         queueSamples += (item.data.length - item.offset) / Math.max(1, item.channels)
       }
 
-      if (config) {
-        const bufferMs = (queueSamples / config.sampleRate) * 1000
+      if (config && config.sampleRate > 0) {
+        const currentBufferMs = (queueSamples / config.sampleRate) * 1000
         const now = performance.now()
         if (now - lastStatusLogMsRef.current > 2000) {
           lastStatusLogMsRef.current = now
-          console.log(`[AudioStream] ScriptProcessor buffer ${bufferMs.toFixed(0)}ms`)
+          console.log(`[AudioStream] ScriptProcessor buffer ${currentBufferMs.toFixed(0)}ms`)
         }
-        const ws = wsRef.current
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'buffer_status', buffer_ms: bufferMs, target_ms: null, underruns: 0 }))
+        if (now - lastScriptStatusMsRef.current >= SCRIPT_STATUS_INTERVAL_MS) {
+          lastScriptStatusMsRef.current = now
+          updateUiBufferMs(currentBufferMs)
+          const ws = wsRef.current
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: 'buffer_status',
+              buffer_ms: currentBufferMs,
+              target_ms: null,
+              underruns: 0,
+            }))
+          }
         }
       }
 
+      const channelOutputs: Float32Array[] = []
       for (let ch = 0; ch < channels; ch += 1) {
-        const channelData = output.getChannelData(ch)
-        for (let i = 0; i < frames; i += 1) {
-          if (!queue.length) {
-            channelData[i] = 0
-            continue
-          }
-          const item = queue[0]
-          const itemChannels = Math.max(1, item.channels)
-          const frameOffset = item.offset
-          let sample = 0
-          if (frameOffset + itemChannels <= item.data.length) {
-            if (itemChannels === 1) {
-              sample = item.data[frameOffset]
-            } else {
-              sample = item.data[frameOffset + Math.min(ch, itemChannels - 1)]
-            }
-          }
-          channelData[i] = sample
+        channelOutputs.push(output.getChannelData(ch))
+      }
 
-          if (ch === channels - 1) {
-            item.offset += itemChannels
-            if (item.offset >= item.data.length) {
-              queue.shift()
-            }
+      for (let i = 0; i < frames; i += 1) {
+        if (!queue.length) {
+          for (let ch = 0; ch < channels; ch += 1) {
+            channelOutputs[ch][i] = 0
           }
+          continue
+        }
+        const item = queue[0]
+        const itemChannels = Math.max(1, item.channels)
+        const frameOffset = item.offset
+
+        for (let ch = 0; ch < channels; ch += 1) {
+          if (frameOffset + itemChannels <= item.data.length) {
+            const srcCh = itemChannels === 1 ? 0 : Math.min(ch, itemChannels - 1)
+            channelOutputs[ch][i] = item.data[frameOffset + srcCh]
+          } else {
+            channelOutputs[ch][i] = 0
+          }
+        }
+
+        item.offset += itemChannels
+        if (item.offset >= item.data.length) {
+          queue.shift()
         }
       }
     }
@@ -138,7 +186,7 @@ export function useAudioStream(wsUrl: string) {
     scriptNodeRef.current = node
     console.warn('[AudioStream] AudioWorklet unavailable; using ScriptProcessor fallback.')
     return scriptNodeRef.current
-  }, [])
+  }, [updateUiBufferMs])
 
   const initAudioWorklet = useCallback(async (audioContext: AudioContext) => {
     if (workletNodeRef.current || scriptNodeRef.current) {
@@ -160,8 +208,21 @@ export function useAudioStream(wsUrl: string) {
       })
 
       workletNode.port.onmessage = (event) => {
-        const { type, bufferMs, targetMs, underruns, droppedSamples } = event.data
-        if (type === 'status') {
+        const payload = event.data as {
+          type?: string
+          bufferMs?: number
+          targetMs?: number
+          underruns?: number
+          droppedSamples?: number
+        }
+        if (payload.type === 'status' && typeof payload.bufferMs === 'number') {
+          const currentBufferMs = payload.bufferMs
+          const targetMs = payload.targetMs
+          const underruns = payload.underruns ?? 0
+          const droppedSamples = payload.droppedSamples ?? 0
+
+          updateUiBufferMs(currentBufferMs)
+
           const now = performance.now()
           const shouldLog = underruns > lastUnderrunsRef.current || now - lastStatusLogMsRef.current > 2000
           if (shouldLog) {
@@ -169,17 +230,22 @@ export function useAudioStream(wsUrl: string) {
             lastUnderrunsRef.current = underruns
 
             const targetStr = typeof targetMs === 'number' ? ` (target ${targetMs.toFixed(0)}ms)` : ''
-            const droppedStr = typeof droppedSamples === 'number' && droppedSamples > 0 ? ` dropped=${droppedSamples}` : ''
+            const droppedStr = droppedSamples > 0 ? ` dropped=${droppedSamples}` : ''
             if (underruns > 0) {
-              console.warn(`[AudioStream] Buffer: ${bufferMs.toFixed(0)}ms${targetStr}, underruns=${underruns}${droppedStr}`)
+              console.warn(`[AudioStream] Buffer: ${currentBufferMs.toFixed(0)}ms${targetStr}, underruns=${underruns}${droppedStr}`)
             } else {
-              console.log(`[AudioStream] Buffer: ${bufferMs.toFixed(0)}ms${targetStr}${droppedStr}`)
+              console.log(`[AudioStream] Buffer: ${currentBufferMs.toFixed(0)}ms${targetStr}${droppedStr}`)
             }
           }
 
           const ws = wsRef.current
-          if (ws && ws.readyState === WebSocket.OPEN && typeof bufferMs === 'number') {
-            ws.send(JSON.stringify({ type: 'buffer_status', buffer_ms: bufferMs, target_ms: targetMs, underruns }))
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: 'buffer_status',
+              buffer_ms: currentBufferMs,
+              target_ms: targetMs ?? null,
+              underruns,
+            }))
           }
         }
       }
@@ -193,109 +259,19 @@ export function useAudioStream(wsUrl: string) {
       console.error('Failed to initialize AudioWorklet:', error)
       return initScriptProcessor(audioContext)
     }
-  }, [initScriptProcessor])
-
-  const startStreamingWebSocket = useCallback(async () => {
-    if (isStreamingRef.current) return
-
-    try {
-      const audioContext = await ensureAudioUnlocked()
-      await initAudioWorklet(audioContext)
-
-      isStreamingRef.current = true
-      audioConfigRef.current = null
-
-      const ws = new WebSocket(`${wsUrl}/ws/audio`)
-      ws.binaryType = 'arraybuffer'
-
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Audio stream connection timeout')), 5000)
-        ws.onopen = () => {
-          clearTimeout(timeout)
-          console.log('Audio stream connected')
-          resolve()
-        }
-        ws.onerror = (err) => {
-          clearTimeout(timeout)
-          console.error('Audio stream connection error:', err)
-          reject(err)
-        }
-      })
-
-      ws.onmessage = (event) => {
-        if (typeof event.data === 'string') {
-          const config = JSON.parse(event.data)
-          if (config.type === 'audio_config') {
-            audioConfigRef.current = {
-              sampleRate: config.sample_rate,
-              channels: config.channels,
-            }
-            console.log('Audio config:', audioConfigRef.current)
-
-            scriptConfigRef.current = audioConfigRef.current
-
-      if (workletNodeRef.current) {
-        let targetBufferMs = initialTargetBufferMs
-        if (typeof config.chunk_frames === 'number' && typeof config.sample_rate === 'number') {
-          const chunkMs = (config.chunk_frames / config.sample_rate) * 1000
-          if (Number.isFinite(chunkMs) && chunkMs > 0) {
-            targetBufferMs = Math.max(50, Math.min(220, Math.max(targetBufferMs, chunkMs * 2.2)))
-          }
-        }
-              workletNodeRef.current.port.postMessage({
-                type: 'config',
-                data: {
-                  sampleRate: config.sample_rate,
-                  channels: config.channels,
-                  targetBufferMs,
-                },
-              })
-            }
-          }
-        } else {
-          if (workletNodeRef.current && audioConfigRef.current) {
-            workletNodeRef.current.port.postMessage({
-              type: 'pcm',
-              data: event.data,
-            }, [event.data])
-          } else if (scriptNodeRef.current && audioConfigRef.current) {
-            const channels = Math.max(1, audioConfigRef.current.channels)
-            const input = new Int16Array(event.data)
-            const floatData = new Float32Array(input.length)
-            for (let i = 0; i < input.length; i += 1) {
-              floatData[i] = input[i] / 32768
-            }
-            scriptQueueRef.current.push({ data: floatData, offset: 0, channels })
-          }
-        }
-      }
-
-      ws.onclose = () => {
-        console.log('Audio stream disconnected')
-        isStreamingRef.current = false
-
-        if (workletNodeRef.current) {
-          workletNodeRef.current.port.postMessage({ type: 'reset' })
-        }
-      }
-
-      wsRef.current = ws
-      isStreamingRef.current = true
-    } catch (error) {
-      console.error('Failed to start audio streaming:', error)
-      isStreamingRef.current = false
-      if (wsRef.current) {
-        wsRef.current.close()
-        wsRef.current = null
-      }
-      throw error
-    }
-  }, [ensureAudioUnlocked, initAudioWorklet, wsUrl, initialTargetBufferMs])
+  }, [initScriptProcessor, updateUiBufferMs])
 
   const stopStreamingWebSocket = useCallback(() => {
-    if (wsRef.current) {
-      wsRef.current.close()
-      wsRef.current = null
+    const ws = wsRef.current
+    wsRef.current = null
+    if (ws) {
+      ws.onopen = null
+      ws.onmessage = null
+      ws.onclose = null
+      ws.onerror = null
+      if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+        ws.close()
+      }
     }
 
     if (workletNodeRef.current) {
@@ -307,13 +283,19 @@ export function useAudioStream(wsUrl: string) {
     }
     scriptQueueRef.current = []
     scriptConfigRef.current = null
+    lastScriptStatusMsRef.current = 0
 
     isStreamingRef.current = false
     audioConfigRef.current = null
-  }, [])
+    if (transportRef.current === 'ws') {
+      transportRef.current = null
+      setTransport('idle')
+    }
+    updateUiBufferMs(null)
+  }, [updateUiBufferMs])
 
   const stopStreamingWebRtc = useCallback(() => {
-    if (rtcStatsTimerRef.current) {
+    if (rtcStatsTimerRef.current !== null) {
       window.clearInterval(rtcStatsTimerRef.current)
       rtcStatsTimerRef.current = null
     }
@@ -329,19 +311,199 @@ export function useAudioStream(wsUrl: string) {
       rtcAudioElRef.current.pause()
       rtcAudioElRef.current.srcObject = null
     }
-    if (rtcWsRef.current) {
-      rtcWsRef.current.close()
-      rtcWsRef.current = null
+    const rtcWs = rtcWsRef.current
+    rtcWsRef.current = null
+    if (rtcWs) {
+      rtcWs.onopen = null
+      rtcWs.onmessage = null
+      rtcWs.onclose = null
+      rtcWs.onerror = null
+      if (rtcWs.readyState === WebSocket.CONNECTING || rtcWs.readyState === WebSocket.OPEN) {
+        rtcWs.close()
+      }
     }
-    if (rtcPcRef.current) {
-      rtcPcRef.current.close()
-      rtcPcRef.current = null
+    const pc = rtcPcRef.current
+    rtcPcRef.current = null
+    if (pc) {
+      pc.ontrack = null
+      pc.onicecandidate = null
+      pc.onconnectionstatechange = null
+      pc.close()
     }
     isStreamingRef.current = false
+    if (transportRef.current === 'webrtc') {
+      transportRef.current = null
+      setTransport('idle')
+    }
   }, [])
 
-  const startStreamingWebRtc = useCallback(async () => {
+  const startStreamingWebSocket = useCallback(async (gen: number) => {
+    if (isStreamingRef.current) return
+
+    const audioContext = await ensureAudioUnlocked()
+    if (gen !== connectGenRef.current) return
+    await initAudioWorklet(audioContext)
+    if (gen !== connectGenRef.current) return
+
+    audioConfigRef.current = null
+    scriptQueueRef.current = []
+    lastScriptStatusMsRef.current = 0
+
+    const ws = new WebSocket(`${wsUrl}/ws/audio`)
+    ws.binaryType = 'arraybuffer'
+    wsRef.current = ws
+
+    let opened = false
+    let settleOpen: (() => void) | null = null
+    let failOpen: ((err: Error) => void) | null = null
+
+    const waitForOpen = new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(() => {
+        failOpen = null
+        settleOpen = null
+        reject(new Error('Audio stream connection timeout'))
+      }, 5000)
+
+      settleOpen = () => {
+        window.clearTimeout(timeout)
+        settleOpen = null
+        failOpen = null
+        resolve()
+      }
+      failOpen = (err: Error) => {
+        window.clearTimeout(timeout)
+        settleOpen = null
+        failOpen = null
+        reject(err)
+      }
+    })
+
+    // Attach all WebSocket handlers BEFORE awaiting onopen so initial audio_config is never missed.
+    ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return
+      if (typeof event.data === 'string') {
+        try {
+          const config = JSON.parse(event.data) as {
+            type?: string
+            sample_rate?: number
+            channels?: number
+            chunk_frames?: number
+          }
+          if (config.type === 'audio_config' && typeof config.sample_rate === 'number' && typeof config.channels === 'number') {
+            audioConfigRef.current = {
+              sampleRate: config.sample_rate,
+              channels: config.channels,
+            }
+            console.log('Audio config:', audioConfigRef.current)
+            scriptConfigRef.current = audioConfigRef.current
+
+            if (workletNodeRef.current) {
+              let targetBufferMs = initialTargetBufferMs
+              if (typeof config.chunk_frames === 'number') {
+                const chunkMs = (config.chunk_frames / config.sample_rate) * 1000
+                if (Number.isFinite(chunkMs) && chunkMs > 0) {
+                  targetBufferMs = Math.max(50, Math.min(220, Math.max(targetBufferMs, chunkMs * 2.2)))
+                }
+              }
+              workletNodeRef.current.port.postMessage({
+                type: 'config',
+                data: {
+                  sampleRate: config.sample_rate,
+                  channels: config.channels,
+                  targetBufferMs,
+                },
+              })
+            }
+          }
+        } catch (parseErr) {
+          console.warn('Invalid audio WS message:', parseErr)
+        }
+      } else if (event.data instanceof ArrayBuffer) {
+        if (workletNodeRef.current && audioConfigRef.current) {
+          workletNodeRef.current.port.postMessage(
+            { type: 'pcm', data: event.data },
+            [event.data]
+          )
+        } else if (scriptNodeRef.current && audioConfigRef.current) {
+          const validBytes = event.data.byteLength - (event.data.byteLength % 2)
+          if (validBytes <= 0) return
+          const channels = Math.max(1, audioConfigRef.current.channels)
+          const input = new Int16Array(event.data, 0, validBytes / 2)
+          const floatData = new Float32Array(input.length)
+          for (let i = 0; i < input.length; i += 1) {
+            floatData[i] = input[i] / 32768
+          }
+          const queue = scriptQueueRef.current
+          while (queue.length >= MAX_SCRIPT_QUEUE_CHUNKS) {
+            queue.shift()
+          }
+          queue.push({ data: floatData, offset: 0, channels })
+        }
+      }
+    }
+
+    ws.onopen = () => {
+      if (wsRef.current !== ws || gen !== connectGenRef.current) {
+        ws.close()
+        return
+      }
+      opened = true
+      console.log('Audio stream connected')
+      settleOpen?.()
+    }
+
+    ws.onerror = () => {
+      const err = new Error('Audio stream connection error')
+      if (!opened) {
+        failOpen?.(err)
+      }
+      if (wsRef.current === ws) {
+        wsRef.current = null
+        isStreamingRef.current = false
+        if (transportRef.current === 'ws') {
+          transportRef.current = null
+          setTransport('idle')
+        }
+        updateUiBufferMs(null)
+      }
+    }
+
+    ws.onclose = () => {
+      if (!opened) {
+        failOpen?.(new Error('Audio stream closed before opening'))
+      }
+      if (wsRef.current === ws) {
+        console.log('Audio stream disconnected')
+        wsRef.current = null
+        isStreamingRef.current = false
+        if (transportRef.current === 'ws') {
+          transportRef.current = null
+          setTransport('idle')
+        }
+        updateUiBufferMs(null)
+        if (workletNodeRef.current) {
+          workletNodeRef.current.port.postMessage({ type: 'reset' })
+        }
+      }
+    }
+
+    try {
+      await waitForOpen
+      if (gen !== connectGenRef.current) {
+        stopStreamingWebSocket()
+        return
+      }
+      isStreamingRef.current = true
+    } catch (error) {
+      console.error('Failed to start audio streaming:', error)
+      stopStreamingWebSocket()
+      throw error
+    }
+  }, [ensureAudioUnlocked, initAudioWorklet, wsUrl, initialTargetBufferMs, stopStreamingWebSocket, updateUiBufferMs])
+
+  const startStreamingWebRtc = useCallback(async (gen: number) => {
     if (!('RTCPeerConnection' in window)) {
+      webrtcDisabledRef.current = true
       throw new Error('WebRTC not supported')
     }
 
@@ -353,58 +515,130 @@ export function useAudioStream(wsUrl: string) {
     const signalWs = new WebSocket(`${wsUrl}/ws/rtc`)
     rtcWsRef.current = signalWs
 
+    let openSettled = false
+    let trackSettled = false
+    let trackReceived = false
+    let remoteDescriptionSet = false
+    const pendingCandidates: RTCIceCandidateInit[] = []
+
+    let resolveOpen: (() => void) | null = null
+    let rejectOpen: ((err: Error) => void) | null = null
+    let openTimeout: number | null = null
+
     const waitForOpen = new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('WebRTC signaling timeout')), 5000)
-      signalWs.onopen = () => {
-        window.clearTimeout(timeout)
-        resolve()
-      }
-      signalWs.onerror = () => {
-        window.clearTimeout(timeout)
-        reject(new Error('WebRTC signaling error'))
-      }
+      resolveOpen = resolve
+      rejectOpen = reject
+      openTimeout = window.setTimeout(() => {
+        if (!openSettled) {
+          openSettled = true
+          reject(new Error('WebRTC signaling timeout'))
+        }
+      }, 5000)
     })
+
+    const succeedOpen = () => {
+      if (openSettled) return
+      openSettled = true
+      if (openTimeout !== null) {
+        window.clearTimeout(openTimeout)
+        openTimeout = null
+      }
+      resolveOpen?.()
+    }
+
+    const failOpen = (err: Error) => {
+      if (openSettled) return
+      openSettled = true
+      if (openTimeout !== null) {
+        window.clearTimeout(openTimeout)
+        openTimeout = null
+      }
+      rejectOpen?.(err)
+    }
+
+    let resolveTrack: (() => void) | null = null
+    let rejectTrack: ((err: Error) => void) | null = null
+    let trackTimeout: number | null = null
 
     const trackReady = new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('WebRTC track timeout')), 8000)
-      pc.ontrack = async (event) => {
-        window.clearTimeout(timeout)
-        const stream = event.streams?.[0] ?? new MediaStream([event.track])
-        try {
-          const receiver = event.receiver
-          if (receiver && 'playoutDelayHint' in receiver) {
-            ;(receiver as RTCRtpReceiver).playoutDelayHint = 0.06
-          }
-
-          try {
-            const ctx = await ensureAudioUnlocked()
-            const source = ctx.createMediaStreamSource(stream)
-            source.connect(ctx.destination)
-            rtcSourceNodeRef.current = source
-          } catch (e) {
-            console.warn('AudioContext stream play failed, falling back to audio element:', e)
-            const audioEl = rtcAudioElRef.current ?? new Audio()
-            audioEl.autoplay = true
-            ;(audioEl as any).playsInline = true
-            audioEl.srcObject = stream
-            rtcAudioElRef.current = audioEl
-            await audioEl.play()
-          }
-        } catch (e) {
-          console.warn('Failed to attach WebRTC audio:', e)
+      resolveTrack = resolve
+      rejectTrack = reject
+      trackTimeout = window.setTimeout(() => {
+        if (!trackSettled) {
+          trackSettled = true
+          reject(new Error('WebRTC track timeout'))
         }
-        resolve()
-      }
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-          window.clearTimeout(timeout)
-          reject(new Error(`WebRTC connection ${pc.connectionState}`))
-        }
-      }
+      }, 8000)
     })
+    // Prevent unhandled rejection if waitForOpen fails before trackReady is awaited.
+    trackReady.catch(() => {})
+
+    const succeedTrack = () => {
+      if (trackSettled) return
+      trackSettled = true
+      trackReceived = true
+      if (trackTimeout !== null) {
+        window.clearTimeout(trackTimeout)
+        trackTimeout = null
+      }
+      resolveTrack?.()
+    }
+
+    const failTrack = (err: Error) => {
+      if (trackSettled) return
+      trackSettled = true
+      if (trackTimeout !== null) {
+        window.clearTimeout(trackTimeout)
+        trackTimeout = null
+      }
+      rejectTrack?.(err)
+    }
+
+    pc.ontrack = async (event) => {
+      if (rtcPcRef.current !== pc || gen !== connectGenRef.current) return
+      const stream = event.streams?.[0] ?? new MediaStream([event.track])
+      try {
+        const receiver = event.receiver as PlayoutDelayReceiver | undefined
+        if (receiver && 'playoutDelayHint' in receiver) {
+          receiver.playoutDelayHint = 0.06
+        }
+
+        // Attach a hidden muted <audio> sink alongside MediaStreamAudioSourceNode so Chromium pumps WebRTC audio.
+        const sinkEl: InlineAudioElement = rtcAudioElRef.current ?? new Audio()
+        sinkEl.autoplay = true
+        sinkEl.playsInline = true
+        sinkEl.muted = true
+        sinkEl.srcObject = stream
+        rtcAudioElRef.current = sinkEl
+
+        try {
+          const ctx = await ensureAudioUnlocked()
+          if (rtcPcRef.current !== pc || gen !== connectGenRef.current) return
+          const source = ctx.createMediaStreamSource(stream)
+          source.connect(ctx.destination)
+          rtcSourceNodeRef.current = source
+          sinkEl.play().catch(() => {
+            // Muted sink play failure is non-fatal when AudioContext is active
+          })
+        } catch (e) {
+          console.warn('AudioContext stream play failed, falling back to audio element:', e)
+          sinkEl.muted = false
+          await sinkEl.play()
+        }
+        succeedTrack()
+      } catch (e) {
+        failTrack(e instanceof Error ? e : new Error('Failed to attach WebRTC audio'))
+      }
+    }
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        failTrack(new Error(`WebRTC connection ${pc.connectionState}`))
+      }
+    }
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate || !signalWs || signalWs.readyState !== WebSocket.OPEN) return
+      if (!event.candidate || signalWs.readyState !== WebSocket.OPEN) return
       signalWs.send(JSON.stringify({
         type: 'candidate',
         candidate: event.candidate.candidate,
@@ -413,19 +647,74 @@ export function useAudioStream(wsUrl: string) {
       }))
     }
 
+    signalWs.onopen = () => {
+      if (rtcWsRef.current !== signalWs || gen !== connectGenRef.current) {
+        signalWs.close()
+        return
+      }
+      succeedOpen()
+    }
+
+    signalWs.onerror = () => {
+      const err = new Error('WebRTC signaling error')
+      failOpen(err)
+      if (!trackReceived) {
+        failTrack(err)
+      }
+    }
+
+    signalWs.onclose = () => {
+      if (!trackReceived) {
+        const err = new Error('WebRTC signaling closed unexpectedly')
+        failOpen(err)
+        failTrack(err)
+      }
+    }
+
     signalWs.onmessage = async (event) => {
+      if (rtcWsRef.current !== signalWs || gen !== connectGenRef.current) return
       try {
-        const msg = JSON.parse(event.data)
+        const msg = JSON.parse(String(event.data)) as {
+          type?: string
+          sdp?: string
+          candidate?: string
+          sdpMid?: string | null
+          sdpMLineIndex?: number | null
+          reason?: string
+        }
+        if (msg.type === 'error') {
+          const reason = msg.reason || 'WebRTC unavailable on server'
+          console.warn('WebRTC unavailable:', reason)
+          webrtcDisabledRef.current = true
+          const err = new Error(reason)
+          failOpen(err)
+          failTrack(err)
+          return
+        }
         if (msg.type === 'answer' && msg.sdp) {
           await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+          remoteDescriptionSet = true
+          while (pendingCandidates.length > 0) {
+            const candidate = pendingCandidates.shift()
+            if (candidate && rtcPcRef.current === pc) {
+              try {
+                await pc.addIceCandidate(candidate)
+              } catch (iceErr) {
+                console.warn('Failed to add queued ICE candidate:', iceErr)
+              }
+            }
+          }
         } else if (msg.type === 'candidate' && msg.candidate) {
-          await pc.addIceCandidate({
+          const candidateInit: RTCIceCandidateInit = {
             candidate: msg.candidate,
             sdpMid: msg.sdpMid ?? null,
             sdpMLineIndex: msg.sdpMLineIndex ?? null,
-          })
-        } else if (msg.type === 'error') {
-          console.warn('WebRTC error:', msg.reason)
+          }
+          if (!remoteDescriptionSet) {
+            pendingCandidates.push(candidateInit)
+          } else {
+            await pc.addIceCandidate(candidateInit)
+          }
         }
       } catch (e) {
         console.warn('Failed to handle WebRTC signaling message:', e)
@@ -433,11 +722,29 @@ export function useAudioStream(wsUrl: string) {
     }
 
     await waitForOpen
+    if (gen !== connectGenRef.current) {
+      stopStreamingWebRtc()
+      return
+    }
+    if (trackSettled && !trackReceived) {
+      await trackReady
+    }
+
     const offer = await pc.createOffer()
+    if (gen !== connectGenRef.current) {
+      stopStreamingWebRtc()
+      return
+    }
     await pc.setLocalDescription(offer)
-    signalWs.send(JSON.stringify({ type: 'offer', sdp: offer.sdp }))
+    if (signalWs.readyState === WebSocket.OPEN) {
+      signalWs.send(JSON.stringify({ type: 'offer', sdp: offer.sdp }))
+    }
 
     await trackReady
+    if (gen !== connectGenRef.current) {
+      stopStreamingWebRtc()
+      return
+    }
     isStreamingRef.current = true
 
     rtcStatsTimerRef.current = window.setInterval(async () => {
@@ -457,35 +764,67 @@ export function useAudioStream(wsUrl: string) {
         // Ignore stats errors
       }
     }, 4000)
-  }, [ensureAudioUnlocked, loadIceServers, wsUrl])
+  }, [ensureAudioUnlocked, loadIceServers, stopStreamingWebRtc, wsUrl])
 
   const startStreaming = useCallback(async () => {
     if (transportRef.current) return
+    if (connectPromiseRef.current) return connectPromiseRef.current
+
     if (!preferredTransportRef.current) {
       const preference = String(import.meta.env.VITE_AUDIO_TRANSPORT || '').toLowerCase()
       preferredTransportRef.current = preference || null
     }
 
-    if (preferredTransportRef.current === 'ws') {
-      await startStreamingWebSocket()
+    const gen = ++connectGenRef.current
+
+    const connectPromise = (async () => {
+      const skipWebRtc = preferredTransportRef.current === 'ws' || webrtcDisabledRef.current
+
+      if (!skipWebRtc) {
+        try {
+          await startStreamingWebRtc(gen)
+          if (gen !== connectGenRef.current) {
+            stopStreamingWebRtc()
+            return
+          }
+          transportRef.current = 'webrtc'
+          setTransport('webrtc')
+          updateUiBufferMs(null)
+          return
+        } catch (error) {
+          console.warn('WebRTC stream failed, falling back to WebSocket:', error)
+          stopStreamingWebRtc()
+          if (gen !== connectGenRef.current) return
+        }
+      }
+
+      await startStreamingWebSocket(gen)
+      if (gen !== connectGenRef.current) {
+        stopStreamingWebSocket()
+        return
+      }
       transportRef.current = 'ws'
-      return
-    }
+      setTransport('ws')
+    })().finally(() => {
+      if (connectGenRef.current === gen) {
+        connectPromiseRef.current = null
+      }
+    })
 
-    try {
-      await startStreamingWebRtc()
-      transportRef.current = 'webrtc'
-      return
-    } catch (error) {
-      console.warn('WebRTC stream failed, falling back to WebSocket:', error)
-      stopStreamingWebRtc()
-    }
-
-    await startStreamingWebSocket()
-    transportRef.current = 'ws'
-  }, [startStreamingWebRtc, startStreamingWebSocket, stopStreamingWebRtc])
+    connectPromiseRef.current = connectPromise
+    return connectPromise
+  }, [
+    startStreamingWebRtc,
+    startStreamingWebSocket,
+    stopStreamingWebRtc,
+    stopStreamingWebSocket,
+    updateUiBufferMs,
+  ])
 
   const stopStreaming = useCallback(() => {
+    connectGenRef.current += 1
+    connectPromiseRef.current = null
+
     if (transportRef.current === 'webrtc') {
       stopStreamingWebRtc()
     } else if (transportRef.current === 'ws') {
@@ -495,7 +834,9 @@ export function useAudioStream(wsUrl: string) {
       stopStreamingWebSocket()
     }
     transportRef.current = null
-  }, [stopStreamingWebRtc, stopStreamingWebSocket])
+    setTransport('idle')
+    updateUiBufferMs(null)
+  }, [stopStreamingWebRtc, stopStreamingWebSocket, updateUiBufferMs])
 
   useEffect(() => {
     const handler = () => {
@@ -516,11 +857,20 @@ export function useAudioStream(wsUrl: string) {
   useEffect(() => {
     return () => {
       stopStreaming()
+      if (workletNodeRef.current) {
+        try {
+          workletNodeRef.current.disconnect()
+        } catch {
+          // Ignore disconnect errors
+        }
+        workletNodeRef.current = null
+      }
       if (audioContextRef.current) {
-        audioContextRef.current.close()
+        audioContextRef.current.close().catch(() => {})
+        audioContextRef.current = null
       }
     }
   }, [stopStreaming])
 
-  return { startStreaming, stopStreaming }
+  return { startStreaming, stopStreaming, transport, bufferMs }
 }

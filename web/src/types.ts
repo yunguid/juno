@@ -56,3 +56,35 @@ export interface LLMConfig {
   available_models: Record<string, string[]>
   default_models: Record<string, string>
 }
+
+export interface HealthStatus {
+  status: string
+  midi_connected: boolean
+  midi_ports: string[]
+  audio_device: string | null
+  audio_capturing?: boolean
+  rtc_available?: boolean
+  llm_provider?: string
+  llm_model?: string
+}
+
+export interface SelectPatchResponse {
+  patch: Patch
+  midi_applied?: boolean
+}
+
+export interface PreviewPatchResponse {
+  status: string
+  midi_applied?: boolean
+  patch?: Patch
+}
+
+export interface VibePreset {
+  id: string
+  title: string
+  subtitle: string
+  prompt: string
+  key: string
+  bpm: number
+  bars: number
+}

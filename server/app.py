@@ -1,50 +1,82 @@
-"""FastAPI backend for Juno"""
+"""FastAPI backend for Juno."""
+
 import asyncio
 import base64
 import json
 import os
+import re
 import sys
 import threading
-from fractions import Fraction
+import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fractions import Fraction
+from pathlib import Path
+
 import numpy as np
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ValidationError
 
 try:
+    import av
     from aiortc import (
         MediaStreamTrack,
-        RTCPeerConnection,
-        RTCSessionDescription,
-        RTCIceCandidate,
         RTCConfiguration,
         RTCIceServer,
+        RTCPeerConnection,
+        RTCSessionDescription,
     )
     from aiortc.sdp import candidate_from_sdp
-    import av
+
     AIORTC_AVAILABLE = True
     AIORTC_IMPORT_ERROR = ""
-except Exception as e:
+except (ImportError, OSError) as exc:
     MediaStreamTrack = None
     RTCPeerConnection = None
     RTCSessionDescription = None
-    RTCIceCandidate = None
     RTCConfiguration = None
     RTCIceServer = None
     candidate_from_sdp = None
     av = None
     AIORTC_AVAILABLE = False
-    AIORTC_IMPORT_ERROR = str(e)
+    AIORTC_IMPORT_ERROR = str(exc)
 
-from .models import Sample, Layer, SoundType, GenerateRequest, LayerEditRequest, AddLayerRequest, StartSessionRequest, GenerateLayerRequest, SelectPatchRequest, Patch, SaveToLibraryRequest, LibrarySample, LibraryListResponse, SaveToLibraryResponse
-from .player import get_player
-from .llm import generate_sample, edit_layer, add_layer, generate_single_layer, improve_layers
-from .llm_providers import get_config, set_config, Provider, DEFAULT_MODELS, AVAILABLE_MODELS
 from .audio import get_audio_capture
 from .export import sample_to_midi_file
-from .patches import get_patches, get_patch_by_id, get_categories, get_subcategories
-from .logger import setup_logging, get_logger
+from .llm import (
+    add_layer,
+    edit_layer,
+    generate_sample,
+    generate_single_layer,
+    improve_layers,
+)
+from .llm_providers import (
+    AVAILABLE_MODELS,
+    DEFAULT_MODELS,
+    Provider,
+    get_config,
+    set_config,
+)
+from .logger import get_logger, setup_logging
+from .models import (
+    AddLayerRequest,
+    GenerateLayerRequest,
+    GenerateRequest,
+    Layer,
+    LayerEditRequest,
+    LibraryListResponse,
+    LibrarySample,
+    Patch,
+    Sample,
+    SaveToLibraryRequest,
+    SaveToLibraryResponse,
+    SelectPatchRequest,
+    SoundType,
+    StartSessionRequest,
+)
+from .patches import get_categories, get_patch_by_id, get_patches, get_subcategories
+from .player import get_player
 
 # Set up logging
 setup_logging("DEBUG")
@@ -54,6 +86,25 @@ log = get_logger("app")
 current_sample: Sample | None = None
 connected_clients: list[WebSocket] = []
 rtc_peers: set = set()
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _set_current_sample(sample: Sample | None) -> None:
+    """Update module-level current_sample while preserving direct attribute access."""
+    globals()["current_sample"] = sample
+
+# Track current patch selections per channel
+current_patches: dict[str, Patch] = {}  # {"bass": Patch, "pad": Patch, "lead": Patch}
+
+CORS_ORIGIN_REGEX = (
+    r"^(?:https://[a-zA-Z0-9-]+\.vercel\.app|http://(?:localhost|127\.0\.0\.1)(?::\d+)?)$"
+)
+
+
+def _parse_cors_origins(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
 
 
 def _parse_ice_servers(raw: str | None):
@@ -61,7 +112,7 @@ def _parse_ice_servers(raw: str | None):
         return None
     try:
         data = json.loads(raw)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         log.warning("Invalid JUNO_RTC_ICE_SERVERS JSON")
         return None
     if not isinstance(data, list):
@@ -79,19 +130,99 @@ def _parse_ice_servers(raw: str | None):
     return servers or None
 
 
+def _sanitize_filename(name: str, extension: str) -> str:
+    """Sanitize a sample name into a safe export filename."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("._-")
+    base = cleaned[:80] if cleaned else "juno_sample"
+    ext = extension.lstrip(".")
+    return f"{base}.{ext}"
+
+
+def _attach_current_patch_to_layer(layer: Layer) -> Layer:
+    """Attach the currently selected channel patch to a layer when unset."""
+    if layer.patch_id is not None:
+        return layer
+    selected = current_patches.get(layer.sound.value)
+    if selected is None:
+        return layer
+    return layer.model_copy(update={"patch_id": selected.id, "patch_name": selected.name})
+
+
+def _attach_current_patches(sample: Sample) -> Sample:
+    """Attach currently selected channel patches to all layers without an explicit patch."""
+    updated_layers = [_attach_current_patch_to_layer(layer) for layer in sample.layers]
+    return sample.model_copy(update={"layers": updated_layers})
+
+
+def _record_sample_audio_sync(
+    sample: Sample,
+    player,
+    audio,
+    extra_time: float = 1.0,
+) -> bytes | None:
+    """Play a sample over MIDI while recording its audio off the event loop."""
+    duration = sample.duration_seconds
+    playback_started = threading.Event()
+    playback_error: list[BaseException] = []
+
+    def _run_playback() -> None:
+        try:
+            player.play_sync(sample, on_started=playback_started.set)
+        except (RuntimeError, OSError, ValueError) as exc:
+            playback_error.append(exc)
+            playback_started.set()
+
+    play_thread = threading.Thread(target=_run_playback, daemon=True)
+    play_thread.start()
+
+    started = playback_started.wait(timeout=5.0)
+    if playback_error:
+        raise playback_error[0]
+    if not started:
+        player.stop()
+        raise RuntimeError("Timed out waiting for MIDI playback to start")
+
+    wav_bytes: bytes | None = None
+    try:
+        wav_bytes = audio.record(duration, extra_time=extra_time)
+    finally:
+        if wav_bytes is None:
+            player.stop()
+        play_thread.join(timeout=duration + 2.0)
+
+    if playback_error:
+        raise playback_error[0]
+    return wav_bytes
+
+
+def _schedule_broadcast(loop: asyncio.AbstractEventLoop, message: dict) -> None:
+    """Schedule a broadcast coroutine onto the event loop from a worker thread."""
+
+    def _spawn() -> None:
+        task = asyncio.create_task(broadcast(message))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+    try:
+        loop.call_soon_threadsafe(_spawn)
+    except RuntimeError:
+        log.debug("Event loop closed before scheduled broadcast could run")
+
+
 if AIORTC_AVAILABLE:
+
     class JunoAudioTrack(MediaStreamTrack):
         """WebRTC audio track that streams audio from MONTAGE capture.
-        
+
         Optimized for low-latency streaming with adaptive queue management.
         """
+
         kind = "audio"
 
-        def __init__(self, audio_capture, loop: asyncio.AbstractEventLoop):
+        def __init__(self, audio_capture, loop: asyncio.AbstractEventLoop) -> None:
             super().__init__()
             self._audio = audio_capture
             self._loop = loop
-            # Larger queue for burst handling, but we'll drop old frames aggressively
             self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8)
             self._channels = max(1, int(self._audio.config.output_channels or 2))
             self._sample_rate = int(self._audio.config.sample_rate or 48000)
@@ -101,9 +232,8 @@ if AIORTC_AVAILABLE:
             self._dropped_frames = 0
             self._total_frames = 0
 
-            def _enqueue(data: bytes):
-                # Drop oldest frames if queue is getting full (keep latency bounded)
-                while self._queue.qsize() >= 6:  # Keep ~2 frames of headroom
+            def _enqueue(data: bytes) -> None:
+                while self._queue.qsize() >= 6:
                     try:
                         self._queue.get_nowait()
                         self._dropped_frames += 1
@@ -115,11 +245,11 @@ if AIORTC_AVAILABLE:
                 except asyncio.QueueFull:
                     self._dropped_frames += 1
 
-            def _callback(data: bytes):
+            def _callback(data: bytes) -> None:
                 try:
                     self._loop.call_soon_threadsafe(_enqueue, data)
                 except RuntimeError:
-                    pass
+                    log.debug("WebRTC audio callback skipped after loop shutdown")
 
             self._callback = _callback
             self._audio.add_callback(self._callback)
@@ -127,12 +257,9 @@ if AIORTC_AVAILABLE:
         async def recv(self):
             while True:
                 try:
-                    # Use timeout to detect stalls
                     data = await asyncio.wait_for(self._queue.get(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    # Return silence frame to keep connection alive
+                except TimeoutError:
                     samples = self._sample_rate // 50  # 20ms of silence
-                    # s16 packed format requires shape (1, samples * channels)
                     silence = np.zeros((1, samples * self._channels), dtype=np.int16)
                     layout = "stereo" if self._channels == 2 else "mono"
                     frame = av.AudioFrame.from_ndarray(silence, format="s16", layout=layout)
@@ -144,50 +271,46 @@ if AIORTC_AVAILABLE:
 
                 if not data:
                     continue
-                    
+
                 samples = len(data) // (2 * self._channels)
                 if samples <= 0:
                     continue
-                    
-                # Audio comes in as interleaved int16: L0, R0, L1, R1, ...
-                # s16 packed format expects shape (1, total_samples) where total = samples * channels
-                audio = np.frombuffer(data, dtype=np.int16).reshape(1, -1)
-                audio = np.ascontiguousarray(audio)
+
+                audio_arr = np.frombuffer(data, dtype=np.int16).reshape(1, -1)
+                audio_arr = np.ascontiguousarray(audio_arr)
 
                 layout = "stereo" if self._channels == 2 else "mono"
-                # Use s16 (packed/interleaved) format - aiortc Opus encoder requires this
-                frame = av.AudioFrame.from_ndarray(audio, format="s16", layout=layout)
+                frame = av.AudioFrame.from_ndarray(audio_arr, format="s16", layout=layout)
                 frame.sample_rate = self._sample_rate
                 frame.pts = self._timestamp
                 frame.time_base = self._time_base
                 self._timestamp += samples
 
-                # Log stats periodically
                 if self._total_frames > 0 and self._total_frames % 500 == 0:
                     drop_rate = (self._dropped_frames / self._total_frames) * 100
                     if drop_rate > 1:
-                        log.warning(f"[WebRTC] Frame drop rate: {drop_rate:.1f}% ({self._dropped_frames}/{self._total_frames})")
+                        log.warning(
+                            f"[WebRTC] Frame drop rate: {drop_rate:.1f}% "
+                            f"({self._dropped_frames}/{self._total_frames})"
+                        )
 
                 return frame
 
-        def stop(self):
+        def stop(self) -> None:
             if self._callback:
                 try:
                     self._audio.remove_callback(self._callback)
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError) as exc:
+                    log.debug(f"Failed to remove WebRTC audio callback: {exc}")
                 self._callback = None
             super().stop()
 else:
     JunoAudioTrack = None
 
-# Track current patch selections per channel
-current_patches: dict[str, Patch] = {}  # {"bass": Patch, "pad": Patch, "lead": Patch}
-
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Startup and shutdown events"""
+async def lifespan(_app: FastAPI):
+    """Startup and shutdown events."""
     log.info("=" * 50)
     log.info("JUNO SERVER STARTING")
     log.info("=" * 50)
@@ -197,18 +320,21 @@ async def lifespan(app: FastAPI):
         import sounddevice as sd
 
         log.info(f"sounddevice: {sd.__version__}")
-    except Exception as e:
-        log.warning(f"sounddevice unavailable: {e}")
+    except (ImportError, OSError) as exc:
+        log.warning(f"sounddevice unavailable: {exc}")
 
     player = get_player()
-    if player.connect():
+    connected = await asyncio.to_thread(player.connect)
+    if connected:
         log.info(f"MIDI connected: {player.port_name}")
     else:
         log.warning("MIDI not connected!")
-        log.info(f"Available MIDI ports: {player.list_ports()}")
+        ports = await asyncio.to_thread(player.list_ports)
+        log.info(f"Available MIDI ports: {ports}")
 
     audio = get_audio_capture()
-    log.info(f"Available audio devices: {audio.list_devices()}")
+    devices = await asyncio.to_thread(audio.list_devices)
+    log.info(f"Available audio devices: {devices}")
 
     log.info("Server ready! Waiting for connections...")
     log.info("=" * 50)
@@ -216,52 +342,74 @@ async def lifespan(app: FastAPI):
     yield
 
     log.info("Shutting down...")
-    player.disconnect()
-    get_audio_capture().stop()
+    if rtc_peers:
+        await asyncio.gather(*(pc.close() for pc in list(rtc_peers)), return_exceptions=True)
+        rtc_peers.clear()
+    if connected_clients:
+        await asyncio.gather(
+            *(ws.close() for ws in list(connected_clients)),
+            return_exceptions=True,
+        )
+        connected_clients.clear()
+    if _background_tasks:
+        for task in list(_background_tasks):
+            task.cancel()
+        await asyncio.gather(*list(_background_tasks), return_exceptions=True)
+        _background_tasks.clear()
+
+    await asyncio.to_thread(player.disconnect)
+    await asyncio.to_thread(get_audio_capture().stop)
 
 
 app = FastAPI(title="Juno", lifespan=lifespan)
 
-# CORS - allow frontend origins
+# CORS - anchored Vercel preview/prod domains, localhost/127.0.0.1 dev ports, plus env allowlist
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "https://juno-wheat.vercel.app",
-        "https://*.vercel.app",
-    ],
-    allow_origin_regex=r"https://.*\.vercel\.app",  # Allow all Vercel preview deployments
+    allow_origins=_parse_cors_origins(os.getenv("JUNO_CORS_ORIGINS")),
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-async def broadcast(message: dict):
-    """Send message to all connected WebSocket clients"""
-    if connected_clients:
-        log.debug(f"Broadcasting to {len(connected_clients)} clients: {message.get('type')}")
-    for client in connected_clients:
-        try:
-            await client.send_json(message)
-        except Exception:
-            pass
+async def broadcast(message: dict) -> None:
+    """Send a JSON message to all connected WebSocket clients and prune failed sockets."""
+    clients = list(connected_clients)
+    if not clients:
+        return
+    log.debug(f"Broadcasting to {len(clients)} clients: {message.get('type')}")
+    results = await asyncio.gather(
+        *(client.send_json(message) for client in clients),
+        return_exceptions=True,
+    )
+    for client, result in zip(clients, results, strict=True):
+        if isinstance(result, BaseException):
+            log.debug(f"Pruning disconnected WebSocket client: {result}")
+            if client in connected_clients:
+                connected_clients.remove(client)
 
 
 # --- REST Endpoints ---
 
+
 @app.get("/api/health")
 async def health():
-    """Health check"""
+    """Health check with hardware, audio, WebRTC, and active LLM status."""
     player = get_player()
+    audio = get_audio_capture()
+    cfg = get_config()
     log.debug("Health check requested")
     return {
         "status": "ok",
         "midi_connected": player.is_connected(),
         "midi_ports": player.list_ports(),
-        "audio_device": get_audio_capture().config.alsa_device
+        "audio_device": audio.get_status_device(),
+        "audio_capturing": audio.is_capturing(),
+        "rtc_available": AIORTC_AVAILABLE,
+        "llm_provider": cfg.provider.value,
+        "llm_model": cfg.get_model(),
     }
 
 
@@ -272,35 +420,34 @@ class LLMConfigRequest(BaseModel):
 
 @app.get("/api/llm/config")
 async def get_llm_config():
-    """Get current LLM configuration"""
+    """Get current LLM configuration."""
     cfg = get_config()
     return {
         "provider": cfg.provider.value,
         "model": cfg.get_model(),
         "available_providers": [p.value for p in Provider],
         "available_models": {p.value: models for p, models in AVAILABLE_MODELS.items()},
-        "default_models": {p.value: m for p, m in DEFAULT_MODELS.items()}
+        "default_models": {p.value: m for p, m in DEFAULT_MODELS.items()},
     }
 
 
 @app.post("/api/llm/config")
 async def update_llm_config(request: LLMConfigRequest):
-    """Update LLM configuration"""
+    """Update LLM configuration."""
     log.info(f"Updating LLM config: provider={request.provider}, model={request.model}")
     try:
         cfg = set_config(provider=request.provider, model=request.model)
         return {
             "provider": cfg.provider.value,
-            "model": cfg.get_model()
+            "model": cfg.get_model(),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/sample")
 async def get_sample():
-    """Get current sample"""
-    global current_sample
+    """Get current sample."""
     log.debug(f"Get sample: {'exists' if current_sample else 'none'}")
     if current_sample is None:
         return {"sample": None}
@@ -309,15 +456,19 @@ async def get_sample():
 
 @app.post("/api/generate")
 async def api_generate(request: GenerateRequest):
-    """Generate a new sample from prompt"""
-    global current_sample
-
+    """Generate a new sample from prompt."""
     log.info(f"Generating sample from prompt: '{request.prompt[:50]}...'")
     log.info(f"  BPM: {request.bpm or 'auto'}, Bars: {request.bars or 'auto'}")
 
     try:
-        sample = generate_sample(request.prompt, request.bpm, request.bars)
-        current_sample = sample
+        sample = await asyncio.to_thread(
+            generate_sample,
+            request.prompt,
+            request.bpm,
+            request.bars,
+        )
+        sample = _attach_current_patches(sample)
+        _set_current_sample(sample)
 
         log.info(f"Sample generated: '{sample.name}'")
         log.info(f"  {len(sample.layers)} layers, {sample.bpm} BPM, {sample.bars} bars")
@@ -326,16 +477,14 @@ async def api_generate(request: GenerateRequest):
 
         await broadcast({"type": "sample_updated", "sample": sample.model_dump()})
         return {"sample": sample.model_dump()}
-    except Exception as e:
-        log.error(f"Generation failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        log.error(f"Generation failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/play")
 async def api_play(layers: list[str] | None = None):
-    """Play current sample (or specific layers)"""
-    global current_sample
-
+    """Play current sample (or specific layers)."""
     if current_sample is None:
         log.warning("Play requested but no sample loaded")
         raise HTTPException(status_code=400, detail="No sample loaded")
@@ -343,345 +492,297 @@ async def api_play(layers: list[str] | None = None):
     player = get_player()
     if not player.is_connected():
         log.error("Play requested but MIDI not connected")
-        raise HTTPException(status_code=500, detail="MIDI not connected")
+        raise HTTPException(status_code=503, detail="MIDI not connected")
 
-    # If specific layers requested, create a filtered sample
     if layers:
         log.info(f"Playing layers: {layers}")
-        filtered_layers = [l for l in current_sample.layers if l.sound.value in layers]
-        play_sample = Sample(
-            id=current_sample.id,
-            name=current_sample.name,
-            bpm=current_sample.bpm,
-            bars=current_sample.bars,
-            layers=filtered_layers
-        )
+        filtered_layers = [
+            layer for layer in current_sample.layers if layer.sound.value in layers
+        ]
+        play_sample = current_sample.model_copy(update={"layers": filtered_layers})
     else:
         log.info("Playing all layers")
         play_sample = current_sample
 
     log.info(f"  Duration: {play_sample.duration_seconds:.1f}s")
 
-    # Start audio capture for streaming
-    audio = get_audio_capture()
-    if not audio.is_capturing():
-        if audio.start():
-            log.info("Audio capture started for playback")
-        else:
-            log.warning("Audio capture failed to start - streaming won't work")
-
-    # Capture the running event loop from this async context
     loop = asyncio.get_running_loop()
 
-    def on_complete():
+    def on_complete() -> None:
         log.info("Playback complete")
-        # Stop audio capture when playback ends
-        audio.stop()
-        log.info("Audio capture stopped")
-        # Schedule broadcast on the captured event loop (called from thread)
-        loop.call_soon_threadsafe(
-            lambda: asyncio.create_task(broadcast({"type": "playback_complete"}))
-        )
+        _schedule_broadcast(loop, {"type": "playback_complete"})
 
-    player.play(play_sample, on_complete=on_complete)
+    try:
+        await asyncio.to_thread(player.play, play_sample, on_complete)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     await broadcast({"type": "playback_started", "duration": play_sample.duration_seconds})
     return {"status": "playing", "duration": play_sample.duration_seconds}
 
 
 @app.post("/api/stop")
 async def api_stop():
-    """Stop playback"""
+    """Stop playback without disturbing active audio stream consumers."""
     log.info("Stopping playback")
     player = get_player()
-    player.stop()
-    # Stop audio capture
-    audio = get_audio_capture()
-    if audio.is_capturing():
-        audio.stop()
-        log.info("Audio capture stopped")
+    await asyncio.to_thread(player.stop)
     await broadcast({"type": "playback_stopped"})
     return {"status": "stopped"}
 
 
 @app.post("/api/layer/{layer_id}/edit")
 async def api_edit_layer(layer_id: str, request: LayerEditRequest):
-    """Edit a specific layer"""
-    global current_sample
-
+    """Edit a specific layer."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
+
+    if not any(layer.id == layer_id for layer in current_sample.layers):
+        raise HTTPException(status_code=404, detail=f"Layer {layer_id} not found")
 
     log.info(f"Editing layer {layer_id}: '{request.prompt[:50]}...'")
 
     try:
-        updated = edit_layer(current_sample, layer_id, request.prompt)
-        current_sample = updated
-        log.info(f"Layer updated successfully")
+        updated = await asyncio.to_thread(
+            edit_layer,
+            current_sample,
+            layer_id,
+            request.prompt,
+        )
+        _set_current_sample(updated)
+        log.info("Layer updated successfully")
         await broadcast({"type": "sample_updated", "sample": updated.model_dump()})
         return {"sample": updated.model_dump()}
-    except Exception as e:
-        log.error(f"Layer edit failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        log.error(f"Layer edit failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/layer/{layer_id}/delete")
 async def api_delete_layer(layer_id: str):
-    """Delete a layer"""
-    global current_sample
-
+    """Delete a layer."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
 
     log.info(f"Deleting layer {layer_id}")
 
-    new_layers = [l for l in current_sample.layers if l.id != layer_id]
-    current_sample = Sample(
-        id=current_sample.id,
-        name=current_sample.name,
-        bpm=current_sample.bpm,
-        bars=current_sample.bars,
-        layers=new_layers
-    )
+    new_layers = [layer for layer in current_sample.layers if layer.id != layer_id]
+    updated = current_sample.model_copy(update={"layers": new_layers})
+    _set_current_sample(updated)
 
-    await broadcast({"type": "sample_updated", "sample": current_sample.model_dump()})
-    return {"sample": current_sample.model_dump()}
+    await broadcast({"type": "sample_updated", "sample": updated.model_dump()})
+    return {"sample": updated.model_dump()}
 
 
 @app.post("/api/layer/add")
 async def api_add_layer(request: AddLayerRequest):
-    """Add a new layer"""
-    global current_sample
-
+    """Add a new layer."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
 
     log.info(f"Adding {request.sound} layer: '{request.prompt[:50]}...'")
 
     try:
-        updated = add_layer(current_sample, request.prompt, request.sound)
-        current_sample = updated
-        log.info(f"Layer added successfully")
+        updated = await asyncio.to_thread(
+            add_layer,
+            current_sample,
+            request.prompt,
+            request.sound,
+        )
+        updated = _attach_current_patches(updated)
+        _set_current_sample(updated)
+        log.info("Layer added successfully")
         await broadcast({"type": "sample_updated", "sample": updated.model_dump()})
         return {"sample": updated.model_dump()}
-    except Exception as e:
-        log.error(f"Add layer failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        log.error(f"Add layer failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/layer/{layer_id}/mute")
 async def api_mute_layer(layer_id: str, muted: bool = True):
-    """Mute/unmute a layer"""
-    global current_sample
-
+    """Mute/unmute a layer."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
 
     log.info(f"{'Muting' if muted else 'Unmuting'} layer {layer_id}")
 
-    new_layers = []
-    for layer in current_sample.layers:
-        if layer.id == layer_id:
-            new_layers.append(Layer(
-                id=layer.id,
-                name=layer.name,
-                sound=layer.sound,
-                notes=layer.notes,
-                muted=muted,
-                volume=layer.volume
-            ))
-        else:
-            new_layers.append(layer)
+    new_layers = [
+        layer.model_copy(update={"muted": muted}) if layer.id == layer_id else layer
+        for layer in current_sample.layers
+    ]
+    updated = current_sample.model_copy(update={"layers": new_layers})
+    _set_current_sample(updated)
 
-    current_sample = Sample(
-        id=current_sample.id,
-        name=current_sample.name,
-        bpm=current_sample.bpm,
-        bars=current_sample.bars,
-        layers=new_layers
-    )
-
-    await broadcast({"type": "sample_updated", "sample": current_sample.model_dump()})
-    return {"sample": current_sample.model_dump()}
+    await broadcast({"type": "sample_updated", "sample": updated.model_dump()})
+    return {"sample": updated.model_dump()}
 
 
 @app.get("/api/export")
 async def api_export():
-    """Export sample as MIDI file"""
-    global current_sample
-
+    """Export sample as MIDI file."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
 
-    log.info(f"Exporting sample as MIDI: '{current_sample.name}'")
+    sample_snapshot = current_sample
+    log.info(f"Exporting sample as MIDI: '{sample_snapshot.name}'")
 
-    midi_bytes = sample_to_midi_file(current_sample)
+    midi_bytes = await asyncio.to_thread(sample_to_midi_file, sample_snapshot)
     b64 = base64.b64encode(midi_bytes).decode()
 
-    filename = f"{current_sample.name.replace(' ', '_')}.mid"
+    filename = _sanitize_filename(sample_snapshot.name, "mid")
     log.info(f"  File: {filename} ({len(midi_bytes)} bytes)")
 
     return {
         "filename": filename,
-        "data": b64
+        "data": b64,
     }
 
 
 @app.get("/api/export/audio")
+@app.post("/api/export/audio")
 async def api_export_audio():
-    """Export sample as WAV audio file (records from Montage while playing)"""
-    global current_sample
-    import threading
-    import time
-
+    """Export sample as WAV audio file (records from MONTAGE while playing)."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
 
     player = get_player()
     if not player.is_connected():
-        raise HTTPException(status_code=500, detail="MIDI not connected")
+        raise HTTPException(status_code=503, detail="MIDI not connected")
 
+    sample_snapshot = current_sample
     audio = get_audio_capture()
-    duration = current_sample.duration_seconds
+    duration = sample_snapshot.duration_seconds
 
-    log.info(f"Exporting sample as audio: '{current_sample.name}' ({duration:.1f}s)")
+    log.info(f"Exporting sample as audio: '{sample_snapshot.name}' ({duration:.1f}s)")
 
-    # We need to start playback and recording almost simultaneously
-    # Use a thread to handle MIDI playback while we record
-    playback_started = threading.Event()
-
-    def play_and_signal():
-        playback_started.set()
-        player.play_sync(current_sample)
-
-    # Start playback thread
-    play_thread = threading.Thread(target=play_and_signal, daemon=True)
-    play_thread.start()
-
-    # Wait for playback to start, then record
-    playback_started.wait(timeout=1.0)
-    time.sleep(0.05)  # Small delay to ensure MIDI notes are sent
-
-    # Record audio (blocking)
-    wav_bytes = audio.record(duration, extra_time=1.0)
+    try:
+        wav_bytes = await asyncio.to_thread(
+            _record_sample_audio_sync,
+            sample_snapshot,
+            player,
+            audio,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if wav_bytes is None:
-        raise HTTPException(status_code=500, detail="Audio recording failed. Check if Montage audio is connected.")
-
-    # Wait for playback thread to finish
-    play_thread.join(timeout=duration + 2.0)
+        raise HTTPException(
+            status_code=503,
+            detail="Audio recording unavailable. Check if MONTAGE audio is connected.",
+        )
 
     b64 = base64.b64encode(wav_bytes).decode()
-    filename = f"{current_sample.name.replace(' ', '_')}.wav"
+    filename = _sanitize_filename(sample_snapshot.name, "wav")
     log.info(f"  Audio file: {filename} ({len(wav_bytes)} bytes)")
 
     return {
         "filename": filename,
-        "data": b64
+        "data": b64,
     }
 
 
 # --- Library endpoints ---
 
+
 @app.post("/api/library/save", response_model=SaveToLibraryResponse)
 async def api_library_save(request: SaveToLibraryRequest):
-    """Save current sample to library (exports audio and uploads to Supabase)"""
-    global current_sample
-    import uuid
-    import threading
-    import time
-
+    """Save current sample to library (exports audio and uploads to Supabase)."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No sample loaded")
 
+    try:
+        safe_device_id = str(uuid.UUID(request.device_id))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid device_id: must be a valid UUID") from exc
+
     player = get_player()
     if not player.is_connected():
-        raise HTTPException(status_code=500, detail="MIDI not connected")
+        raise HTTPException(status_code=503, detail="MIDI not connected")
 
-    # Import supabase helpers
-    try:
-        from .supabase import upload_audio, save_sample_metadata
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    from .supabase import save_sample_metadata, upload_audio
 
+    sample_snapshot = current_sample
     audio = get_audio_capture()
-    duration = current_sample.duration_seconds
+    duration = sample_snapshot.duration_seconds
     sample_id = str(uuid.uuid4())
 
-    log.info(f"Saving to library: '{current_sample.name}' ({duration:.1f}s)")
+    log.info(f"Saving to library: '{sample_snapshot.name}' ({duration:.1f}s)")
 
-    # Record audio (same logic as export)
-    playback_started = threading.Event()
-
-    def play_and_signal():
-        playback_started.set()
-        player.play_sync(current_sample)
-
-    play_thread = threading.Thread(target=play_and_signal, daemon=True)
-    play_thread.start()
-
-    playback_started.wait(timeout=1.0)
-    time.sleep(0.05)
-
-    wav_bytes = audio.record(duration, extra_time=1.0)
+    try:
+        wav_bytes = await asyncio.to_thread(
+            _record_sample_audio_sync,
+            sample_snapshot,
+            player,
+            audio,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if wav_bytes is None:
-        raise HTTPException(status_code=500, detail="Audio recording failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Audio recording unavailable. Check if MONTAGE audio is connected.",
+        )
 
-    play_thread.join(timeout=duration + 2.0)
-
-    # Upload to Supabase Storage
     try:
-        audio_url = upload_audio(request.device_id, sample_id, wav_bytes)
-    except Exception as e:
-        log.error(f"Failed to upload audio: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to upload audio: {e}")
+        audio_url = await asyncio.to_thread(upload_audio, safe_device_id, sample_id, wav_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.error(f"Failed to upload audio: {exc}")
+        raise HTTPException(status_code=500, detail=f"Failed to upload audio: {exc}") from exc
 
-    # Save metadata to database
     layers_json = [
         {"sound": layer.sound.value, "name": layer.name, "patch_name": layer.patch_name}
-        for layer in current_sample.layers
+        for layer in sample_snapshot.layers
     ]
 
     metadata = {
         "id": sample_id,
-        "device_id": request.device_id,
-        "name": current_sample.name,
-        "prompt": current_sample.prompt,
-        "key": current_sample.key,
-        "bpm": current_sample.bpm,
-        "bars": current_sample.bars,
-        "duration_seconds": current_sample.duration_seconds,
+        "device_id": safe_device_id,
+        "name": sample_snapshot.name,
+        "prompt": sample_snapshot.prompt,
+        "key": sample_snapshot.key,
+        "bpm": sample_snapshot.bpm,
+        "bars": sample_snapshot.bars,
+        "duration_seconds": sample_snapshot.duration_seconds,
         "audio_url": audio_url,
         "layers_json": layers_json,
     }
 
     try:
-        result = save_sample_metadata(metadata)
+        result = await asyncio.to_thread(save_sample_metadata, metadata)
         log.info(f"Saved to library: {sample_id}")
-    except Exception as e:
-        log.error(f"Failed to save metadata: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to save metadata: {e}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.error(f"Failed to save metadata: {exc}")
+        raise HTTPException(status_code=500, detail=f"Failed to save metadata: {exc}") from exc
 
     return SaveToLibraryResponse(
         id=result["id"],
         audio_url=result["audio_url"],
-        created_at=result["created_at"]
+        created_at=result["created_at"],
     )
 
 
 @app.get("/api/library", response_model=LibraryListResponse)
-async def api_library_list(device_id: str, limit: int = 20, offset: int = 0):
-    """List samples in library for a device"""
-    try:
-        from .supabase import get_samples
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def api_library_list(
+    device_id: str,
+    limit: int = Query(default=20, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """List samples in library for a device."""
+    from .supabase import get_samples
 
     try:
-        samples_data, total = get_samples(device_id, limit, offset)
-    except Exception as e:
-        log.error(f"Failed to fetch library: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch library: {e}")
+        samples_data, total = await asyncio.to_thread(get_samples, device_id, limit, offset)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.error(f"Failed to fetch library: {exc}")
+        raise HTTPException(status_code=500, detail=f"Failed to fetch library: {exc}") from exc
 
     samples = [
         LibrarySample(
@@ -694,7 +795,7 @@ async def api_library_list(device_id: str, limit: int = 20, offset: int = 0):
             duration_seconds=s.get("duration_seconds"),
             audio_url=s["audio_url"],
             layers=s.get("layers_json"),
-            created_at=s["created_at"]
+            created_at=s["created_at"],
         )
         for s in samples_data
     ]
@@ -704,17 +805,16 @@ async def api_library_list(device_id: str, limit: int = 20, offset: int = 0):
 
 @app.delete("/api/library/{sample_id}")
 async def api_library_delete(sample_id: str, device_id: str):
-    """Delete a sample from library"""
-    try:
-        from .supabase import delete_sample
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Delete a sample from library."""
+    from .supabase import delete_sample
 
     try:
-        success = delete_sample(sample_id, device_id)
-    except Exception as e:
-        log.error(f"Failed to delete sample: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete: {e}")
+        success = await asyncio.to_thread(delete_sample, sample_id, device_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.error(f"Failed to delete sample: {exc}")
+        raise HTTPException(status_code=500, detail=f"Failed to delete: {exc}") from exc
 
     if not success:
         raise HTTPException(status_code=404, detail="Sample not found or not owned by you")
@@ -725,80 +825,92 @@ async def api_library_delete(sample_id: str, device_id: str):
 
 # --- Step-by-step generation endpoints ---
 
+
 @app.post("/api/session/start")
 async def api_start_session(request: StartSessionRequest):
-    """Start a new step-by-step session with initial settings"""
-    global current_sample
-    import uuid
-
+    """Start a new step-by-step session with initial settings."""
     log.info(f"Starting new session: '{request.prompt[:50]}...'")
     log.info(f"  Key: {request.key}, BPM: {request.bpm}, Bars: {request.bars}")
 
-    # Create empty sample with settings
-    current_sample = Sample(
+    sample = Sample(
         id=str(uuid.uuid4())[:8],
         name="New Sample",
         prompt=request.prompt,
         key=request.key,
         bpm=request.bpm,
         bars=request.bars,
-        layers=[]
+        layers=[],
     )
+    _set_current_sample(sample)
 
-    await broadcast({"type": "sample_updated", "sample": current_sample.model_dump()})
-    return {"sample": current_sample.model_dump()}
+    await broadcast({"type": "sample_updated", "sample": sample.model_dump()})
+    return {"sample": sample.model_dump()}
 
 
 @app.post("/api/session/generate-layer")
 async def api_generate_layer(request: GenerateLayerRequest):
-    """Generate a single layer for the current session"""
-    global current_sample
-
+    """Generate a single layer for the current session."""
     if current_sample is None:
-        raise HTTPException(status_code=400, detail="No session started. Call /api/session/start first")
+        raise HTTPException(
+            status_code=400,
+            detail="No session started. Call /api/session/start first",
+        )
+
+    sample_snapshot = current_sample
+    existing_same = next(
+        (layer for layer in sample_snapshot.layers if layer.sound == request.sound),
+        None,
+    )
+    existing_others = [
+        layer for layer in sample_snapshot.layers if layer.sound != request.sound
+    ]
 
     log.info(f"Generating {request.sound.value} layer...")
 
     try:
-        layer = generate_single_layer(
+        layer = await asyncio.to_thread(
+            generate_single_layer,
             sound_type=request.sound,
-            prompt=current_sample.prompt,
-            key=current_sample.key,
-            bpm=current_sample.bpm,
-            bars=current_sample.bars,
-            existing_layers=current_sample.layers if current_sample.layers else None
+            prompt=sample_snapshot.prompt,
+            key=sample_snapshot.key,
+            bpm=sample_snapshot.bpm,
+            bars=sample_snapshot.bars,
+            existing_layers=existing_others if existing_others else None,
         )
 
-        # Add or replace layer of this sound type
-        new_layers = [l for l in current_sample.layers if l.sound != request.sound]
+        # Attach selected patch from current_patches, or preserve prior layer's patch
+        layer = _attach_current_patch_to_layer(layer)
+        if layer.patch_id is None and existing_same is not None and existing_same.patch_id:
+            layer = layer.model_copy(
+                update={
+                    "patch_id": existing_same.patch_id,
+                    "patch_name": existing_same.patch_name,
+                }
+            )
+
+        base_sample = current_sample if current_sample is not None else sample_snapshot
+        new_layers = [item for item in base_sample.layers if item.sound != request.sound]
         new_layers.append(layer)
 
         # Sort layers: pad, lead, bass (logical order)
         order = {SoundType.PAD: 0, SoundType.LEAD: 1, SoundType.BASS: 2}
-        new_layers.sort(key=lambda l: order.get(l.sound, 99))
+        new_layers.sort(key=lambda item: order.get(item.sound, 99))
 
-        current_sample = Sample(
-            id=current_sample.id,
-            name=current_sample.name,
-            prompt=current_sample.prompt,
-            key=current_sample.key,
-            bpm=current_sample.bpm,
-            bars=current_sample.bars,
-            layers=new_layers
-        )
+        updated = base_sample.model_copy(update={"layers": new_layers})
+        _set_current_sample(updated)
 
         log.info(f"Layer added: {request.sound.value} - '{layer.name}'")
-        await broadcast({"type": "sample_updated", "sample": current_sample.model_dump()})
-        return {"sample": current_sample.model_dump(), "layer": layer.model_dump()}
+        await broadcast({"type": "sample_updated", "sample": updated.model_dump()})
+        return {"sample": updated.model_dump(), "layer": layer.model_dump()}
 
-    except Exception as e:
-        log.error(f"Layer generation failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        log.error(f"Layer generation failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/session/regenerate-layer")
 async def api_regenerate_layer(request: GenerateLayerRequest):
-    """Regenerate a layer (delete and create new)"""
+    """Regenerate a layer (delete and create new)."""
     return await api_generate_layer(request)
 
 
@@ -808,16 +920,13 @@ class ImproveRequest(BaseModel):
 
 @app.post("/api/session/improve")
 async def api_improve_layers(request: ImproveRequest):
-    """Improve layers based on user feedback"""
-    global current_sample
-
+    """Improve layers based on user feedback."""
     if current_sample is None:
         raise HTTPException(status_code=400, detail="No session started")
 
     if not current_sample.layers:
         raise HTTPException(status_code=400, detail="No layers to improve")
 
-    # Check if any feedback was provided
     has_feedback = any(f.strip() for f in request.feedback.values())
     if not has_feedback:
         raise HTTPException(status_code=400, detail="No feedback provided")
@@ -825,19 +934,24 @@ async def api_improve_layers(request: ImproveRequest):
     log.info(f"Improving layers with feedback: {request.feedback}")
 
     try:
-        updated_sample = improve_layers(current_sample, request.feedback)
-        current_sample = updated_sample
+        updated_sample = await asyncio.to_thread(
+            improve_layers,
+            current_sample,
+            request.feedback,
+        )
+        _set_current_sample(updated_sample)
 
-        log.info(f"Layers improved successfully")
-        await broadcast({"type": "sample_updated", "sample": current_sample.model_dump()})
-        return {"sample": current_sample.model_dump()}
+        log.info("Layers improved successfully")
+        await broadcast({"type": "sample_updated", "sample": updated_sample.model_dump()})
+        return {"sample": updated_sample.model_dump()}
 
-    except Exception as e:
-        log.error(f"Layer improvement failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        log.error(f"Layer improvement failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # --- Patch/Sound Selection Endpoints ---
+
 
 @app.get("/api/patches")
 async def api_get_patches(
@@ -846,19 +960,21 @@ async def api_get_patches(
     search: str | None = None,
     sound_type: str | None = None,
     all_sounds: bool = False,
-    limit: int = 50,
-    offset: int = 0
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ):
-    """Get available patches with optional filtering"""
-    log.debug(f"Get patches: category={category}, search={search}, sound_type={sound_type}, all_sounds={all_sounds}")
+    """Get available patches with optional filtering."""
+    log.debug(
+        f"Get patches: category={category}, search={search}, "
+        f"sound_type={sound_type}, all_sounds={all_sounds}"
+    )
 
-    # Convert sound_type string to enum if provided
     sound_type_enum = None
     if sound_type:
         try:
             sound_type_enum = SoundType(sound_type)
         except ValueError:
-            pass
+            log.debug(f"Ignoring unknown sound_type filter: {sound_type}")
 
     patches, total = get_patches(
         category=category,
@@ -867,7 +983,7 @@ async def api_get_patches(
         sound_type=sound_type_enum,
         all_sounds=all_sounds,
         limit=limit,
-        offset=offset
+        offset=offset,
     )
 
     categories = get_categories()
@@ -877,89 +993,74 @@ async def api_get_patches(
         "patches": [p.model_dump() for p in patches],
         "total": total,
         "categories": [c.model_dump() for c in categories],
-        "subcategories": subcategories
+        "subcategories": subcategories,
     }
 
 
 @app.get("/api/patches/categories")
 async def api_get_patch_categories():
-    """Get all patch categories with counts"""
+    """Get all patch categories with counts."""
     categories = get_categories()
     return {"categories": [c.model_dump() for c in categories]}
 
 
 @app.post("/api/sound/{channel}/select")
 async def api_select_sound(channel: str, request: SelectPatchRequest):
-    """Select a patch for a channel (bass, pad, lead)"""
-    global current_patches, current_sample
-
-    # Validate channel
+    """Select a patch for a channel (bass, pad, lead)."""
     try:
         sound_type = SoundType(channel)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"Invalid channel: {channel}. Must be bass, pad, or lead")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid channel: {channel}. Must be bass, pad, or lead",
+        ) from exc
 
-    # Get the patch
     patch = get_patch_by_id(request.patch_id)
     if not patch:
         raise HTTPException(status_code=404, detail=f"Patch not found: {request.patch_id}")
 
     log.info(f"Selecting {channel} patch: {patch.name} (id={patch.id})")
 
-    # Send MIDI program change
     player = get_player()
+    midi_applied = False
     if player.is_connected():
-        player.select_patch(sound_type, patch)
+        midi_applied = await asyncio.to_thread(player.select_patch, sound_type, patch)
 
-    # Store current selection
     current_patches[channel] = patch
 
-    # Update current sample's layer if it exists
-    if current_sample:
-        new_layers = []
-        for layer in current_sample.layers:
-            if layer.sound == sound_type:
-                # Update this layer with the new patch
-                new_layers.append(Layer(
-                    id=layer.id,
-                    name=layer.name,
-                    sound=layer.sound,
-                    notes=layer.notes,
-                    muted=layer.muted,
-                    volume=layer.volume,
-                    portamento=layer.portamento,
-                    portamento_time=layer.portamento_time,
-                    patch_id=patch.id,
-                    patch_name=patch.name
-                ))
-            else:
-                new_layers.append(layer)
+    if current_sample is not None:
+        new_layers = [
+            layer.model_copy(update={"patch_id": patch.id, "patch_name": patch.name})
+            if layer.sound == sound_type
+            else layer
+            for layer in current_sample.layers
+        ]
+        updated = current_sample.model_copy(update={"layers": new_layers})
+        _set_current_sample(updated)
+        await broadcast({"type": "sample_updated", "sample": updated.model_dump()})
 
-        current_sample = Sample(
-            id=current_sample.id,
-            name=current_sample.name,
-            prompt=current_sample.prompt,
-            key=current_sample.key,
-            bpm=current_sample.bpm,
-            bars=current_sample.bars,
-            layers=new_layers
-        )
-        await broadcast({"type": "sample_updated", "sample": current_sample.model_dump()})
-
-    await broadcast({"type": "patch_selected", "channel": channel, "patch": patch.model_dump()})
-    return {"patch": patch.model_dump()}
+    await broadcast(
+        {
+            "type": "patch_selected",
+            "channel": channel,
+            "patch": patch.model_dump(),
+            "midi_applied": midi_applied,
+        }
+    )
+    return {"patch": patch.model_dump(), "midi_applied": midi_applied}
 
 
 @app.post("/api/sound/{channel}/preview")
 async def api_preview_sound(channel: str, request: SelectPatchRequest):
-    """Preview a patch by sending program change and playing a test note"""
-    # Validate channel
+    """Preview a patch by sending program change and playing a test phrase."""
     try:
         sound_type = SoundType(channel)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"Invalid channel: {channel}. Must be bass, pad, or lead")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid channel: {channel}. Must be bass, pad, or lead",
+        ) from exc
 
-    # Get the patch
     patch = get_patch_by_id(request.patch_id)
     if not patch:
         raise HTTPException(status_code=404, detail=f"Patch not found: {request.patch_id}")
@@ -968,82 +1069,116 @@ async def api_preview_sound(channel: str, request: SelectPatchRequest):
 
     player = get_player()
     if not player.is_connected():
-        raise HTTPException(status_code=500, detail="MIDI not connected")
+        return {
+            "status": "midi_offline",
+            "patch": patch.model_dump(),
+            "midi_applied": False,
+        }
 
-    # Preview runs synchronously and plays test notes
-    player.preview_patch(sound_type, patch)
-
-    return {"status": "previewed", "patch": patch.model_dump()}
+    await asyncio.to_thread(player.preview_patch, sound_type, patch)
+    return {
+        "status": "previewed",
+        "patch": patch.model_dump(),
+        "midi_applied": True,
+    }
 
 
 @app.get("/api/sounds/current")
 async def api_get_current_sounds():
-    """Get currently selected sounds for all channels"""
-    global current_patches
-
+    """Get currently selected sounds for all channels."""
     return {
-        "bass": current_patches.get("bass").model_dump() if current_patches.get("bass") else None,
-        "pad": current_patches.get("pad").model_dump() if current_patches.get("pad") else None,
-        "lead": current_patches.get("lead").model_dump() if current_patches.get("lead") else None
+        "bass": current_patches["bass"].model_dump() if "bass" in current_patches else None,
+        "pad": current_patches["pad"].model_dump() if "pad" in current_patches else None,
+        "lead": current_patches["lead"].model_dump() if "lead" in current_patches else None,
     }
 
 
 # --- WebSocket for real-time communication ---
 
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket for real-time updates"""
+    """WebSocket for real-time updates and control."""
     await websocket.accept()
     connected_clients.append(websocket)
     log.info(f"WebSocket client connected ({len(connected_clients)} total)")
 
     try:
-        # Send current state
-        if current_sample:
-            await websocket.send_json({
-                "type": "sample_updated",
-                "sample": current_sample.model_dump()
-            })
+        if current_sample is not None:
+            await websocket.send_json(
+                {
+                    "type": "sample_updated",
+                    "sample": current_sample.model_dump(),
+                }
+            )
 
-        # Handle incoming messages
         while True:
-            data = await websocket.receive_json()
+            try:
+                data = await websocket.receive_json()
+            except (ValueError, json.JSONDecodeError):
+                await websocket.send_json({"type": "error", "detail": "Invalid JSON message"})
+                continue
+
+            if not isinstance(data, dict):
+                await websocket.send_json(
+                    {"type": "error", "detail": "Message must be a JSON object"}
+                )
+                continue
+
             msg_type = data.get("type")
             log.debug(f"WebSocket message: {msg_type}")
 
-            if msg_type == "play":
-                layers = data.get("layers")  # Optional: specific layers to play
-                await api_play(layers)
+            try:
+                if msg_type == "play":
+                    layers = data.get("layers")
+                    if layers is not None and (
+                        not isinstance(layers, list)
+                        or not all(isinstance(item, str) for item in layers)
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="layers must be a list of layer sound names",
+                        )
+                    await api_play(layers)
 
-            elif msg_type == "stop":
-                await api_stop()
+                elif msg_type == "stop":
+                    await api_stop()
 
-            elif msg_type == "generate":
-                prompt = data.get("prompt", "")
-                bpm = data.get("bpm")
-                bars = data.get("bars")
-                await api_generate(GenerateRequest(prompt=prompt, bpm=bpm, bars=bars))
+                elif msg_type == "generate":
+                    prompt = data.get("prompt", "")
+                    bpm = data.get("bpm")
+                    bars = data.get("bars")
+                    await api_generate(GenerateRequest(prompt=prompt, bpm=bpm, bars=bars))
+            except HTTPException as exc:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "detail": exc.detail,
+                        "status_code": exc.status_code,
+                    }
+                )
+            except ValidationError as exc:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
 
     except WebSocketDisconnect:
-        connected_clients.remove(websocket)
-        log.info(f"WebSocket client disconnected ({len(connected_clients)} remaining)")
-        # Stop playback and silence all notes when client disconnects
-        player = get_player()
-        player.stop()
-    except Exception as e:
-        log.error(f"WebSocket error: {e}")
+        log.info("WebSocket client disconnected")
+    except (RuntimeError, OSError) as exc:
+        log.error(f"WebSocket error: {exc}")
+    finally:
         if websocket in connected_clients:
             connected_clients.remove(websocket)
-        # Also stop on error
-        player = get_player()
-        player.stop()
+        log.info(f"WebSocket clients remaining: {len(connected_clients)}")
+        if not connected_clients:
+            player = get_player()
+            await asyncio.to_thread(player.stop)
 
 
 # --- WebSocket for audio streaming ---
 
+
 @app.websocket("/ws/audio")
 async def audio_websocket(websocket: WebSocket):
-    """WebSocket for streaming audio from M8X"""
+    """WebSocket for streaming audio from M8X."""
     await websocket.accept()
     log.info("Audio WebSocket client connected")
 
@@ -1051,20 +1186,20 @@ async def audio_websocket(websocket: WebSocket):
     loop = asyncio.get_running_loop()
     audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8)
     throttle_event = threading.Event()
+    disconnect_event = asyncio.Event()
     client_buffer_ms: float = 0.0
     recv_task: asyncio.Task | None = None
+    disconnect_task: asyncio.Task | None = None
+    retained = False
 
-    # When client buffer grows too large, stop sending to avoid runaway latency.
-    # The worklet continues consuming buffered audio, reducing latency until we resume.
     low_water_ms = 80.0
     high_water_ms = 160.0
 
-    def _enqueue_audio(data: bytes):
+    def _enqueue_audio(data: bytes) -> None:
         if throttle_event.is_set():
             return
 
         if audio_queue.full():
-            # Prefer dropping oldest audio to keep latency bounded.
             try:
                 audio_queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -1073,37 +1208,37 @@ async def audio_websocket(websocket: WebSocket):
         try:
             audio_queue.put_nowait(data)
         except asyncio.QueueFull:
-            pass
+            log.debug("Audio queue full while enqueuing chunk")
 
-    def audio_callback(data: bytes):
+    def audio_callback(data: bytes) -> None:
         try:
             loop.call_soon_threadsafe(_enqueue_audio, data)
         except RuntimeError:
-            # Event loop may be closed during shutdown.
-            pass
+            log.debug("Audio callback skipped after event loop closed")
 
     audio.add_callback(audio_callback)
 
-    if not audio.is_capturing():
-        if audio.start():
-            log.info("Audio capture started")
-        else:
-            log.warning("Failed to start audio capture")
+    retained = await asyncio.to_thread(audio.retain_capture)
+    if retained:
+        log.info("Audio capture retained for WebSocket consumer")
+    else:
+        log.warning("Failed to retain/start audio capture for WebSocket consumer")
 
     try:
-        # Send audio config (output channels, not capture channels)
-        await websocket.send_json({
-            "type": "audio_config",
-            "sample_rate": audio.config.sample_rate,
-            "channels": audio.config.output_channels,
-            "chunk_frames": audio.config.chunk_frames,
-            "bytes_per_sample": 2,
-            "sample_format": "s16le",
-            "interleaved": True,
-            "stream_version": 1,
-        })
+        await websocket.send_json(
+            {
+                "type": "audio_config",
+                "sample_rate": audio.config.sample_rate,
+                "channels": audio.config.output_channels,
+                "chunk_frames": audio.config.chunk_frames,
+                "bytes_per_sample": 2,
+                "sample_format": "s16le",
+                "interleaved": True,
+                "stream_version": 1,
+            }
+        )
 
-        async def receive_control():
+        async def receive_control() -> None:
             nonlocal client_buffer_ms, low_water_ms, high_water_ms
             try:
                 while True:
@@ -1123,7 +1258,6 @@ async def audio_websocket(websocket: WebSocket):
                     except (TypeError, ValueError):
                         target_ms = 0.0
 
-                    # Track client-provided target to favor smooth playback while keeping bounded latency.
                     if target_ms > 0:
                         low_water_ms = max(40.0, target_ms - 15.0)
                         high_water_ms = max(low_water_ms + 40.0, target_ms + 50.0)
@@ -1133,33 +1267,54 @@ async def audio_websocket(websocket: WebSocket):
                     elif client_buffer_ms < low_water_ms:
                         throttle_event.clear()
             except WebSocketDisconnect:
-                pass
-            except Exception:
-                pass
+                log.debug("Audio WebSocket control receiver disconnected")
+            except (RuntimeError, OSError, ValueError, json.JSONDecodeError) as exc:
+                log.debug(f"Audio WebSocket control receiver stopped: {exc}")
+            finally:
+                disconnect_event.set()
 
         recv_task = asyncio.create_task(receive_control())
+        disconnect_task = asyncio.create_task(disconnect_event.wait())
 
-        while True:
-            # Get audio data and send
-            data = await audio_queue.get()
+        while not disconnect_event.is_set():
+            try:
+                data = audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                get_task = asyncio.create_task(audio_queue.get())
+                done, _ = await asyncio.wait(
+                    {get_task, disconnect_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect_task in done:
+                    if not get_task.done():
+                        get_task.cancel()
+                        await asyncio.gather(get_task, return_exceptions=True)
+                    break
+                data = get_task.result()
+
             if throttle_event.is_set():
                 continue
+
             try:
                 await websocket.send_bytes(data)
-            except Exception:
-                # WebSocket closed or error - exit send loop gracefully
+            except (WebSocketDisconnect, RuntimeError, OSError) as exc:
+                log.debug(f"Audio WebSocket send loop ended: {exc}")
                 break
 
     except WebSocketDisconnect:
         log.info("Audio WebSocket client disconnected")
     finally:
+        disconnect_event.set()
+        if disconnect_task is not None and not disconnect_task.done():
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
         if recv_task is not None:
-            try:
+            if not recv_task.done():
                 recv_task.cancel()
-                await recv_task
-            except Exception:
-                pass
+            await asyncio.gather(recv_task, return_exceptions=True)
         audio.remove_callback(audio_callback)
+        if retained:
+            await asyncio.to_thread(audio.release_capture)
 
 
 @app.websocket("/ws/rtc")
@@ -1168,7 +1323,9 @@ async def rtc_websocket(websocket: WebSocket):
     await websocket.accept()
 
     if not AIORTC_AVAILABLE:
-        await websocket.send_json({"type": "error", "reason": f"aiortc unavailable: {AIORTC_IMPORT_ERROR}"})
+        await websocket.send_json(
+            {"type": "error", "reason": f"aiortc unavailable: {AIORTC_IMPORT_ERROR}"}
+        )
         await websocket.close()
         return
 
@@ -1184,32 +1341,24 @@ async def rtc_websocket(websocket: WebSocket):
     audio = get_audio_capture()
     loop = asyncio.get_running_loop()
     track = JunoAudioTrack(audio, loop)
+    retained = False
 
-    if not audio.is_capturing():
-        if audio.start():
-            log.info("Audio capture started for WebRTC")
-        else:
-            log.warning("Failed to start audio capture for WebRTC")
+    retained = await asyncio.to_thread(audio.retain_capture)
+    if retained:
+        log.info("Audio capture retained for WebRTC consumer")
+    else:
+        log.warning("Failed to retain/start audio capture for WebRTC consumer")
 
     pc.addTrack(track)
 
-    @pc.on("icecandidate")
-    async def on_icecandidate(candidate):
-        if candidate is None:
-            return
-        try:
-            await websocket.send_json({
-                "type": "candidate",
-                "candidate": candidate.to_sdp(),
-                "sdpMid": candidate.sdpMid,
-                "sdpMLineIndex": candidate.sdpMLineIndex,
-            })
-        except Exception:
-            pass
-
     try:
         while True:
-            msg = await websocket.receive_json()
+            try:
+                msg = await websocket.receive_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                log.warning(f"Invalid WebRTC signaling JSON: {exc}")
+                continue
+
             if not isinstance(msg, dict):
                 continue
 
@@ -1222,10 +1371,12 @@ async def rtc_websocket(websocket: WebSocket):
                 await pc.setRemoteDescription(offer)
                 answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
-                await websocket.send_json({
-                    "type": "answer",
-                    "sdp": pc.localDescription.sdp,
-                })
+                await websocket.send_json(
+                    {
+                        "type": "answer",
+                        "sdp": pc.localDescription.sdp,
+                    }
+                )
             elif msg_type == "candidate":
                 candidate_sdp = msg.get("candidate")
                 if not candidate_sdp:
@@ -1235,21 +1386,37 @@ async def rtc_websocket(websocket: WebSocket):
                     candidate.sdpMid = msg.get("sdpMid")
                     candidate.sdpMLineIndex = msg.get("sdpMLineIndex")
                     await pc.addIceCandidate(candidate)
-                except Exception as e:
-                    log.warning(f"WebRTC ICE candidate error: {e}")
+                except (ValueError, RuntimeError, TypeError) as exc:
+                    log.warning(f"WebRTC ICE candidate error: {exc}")
             elif msg_type == "close":
                 break
     except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        log.warning(f"WebRTC signaling error: {e}")
+        log.debug("WebRTC signaling client disconnected")
+    except (RuntimeError, OSError, ValueError) as exc:
+        log.warning(f"WebRTC signaling error: {exc}")
     finally:
         try:
             await pc.close()
-        except Exception:
-            pass
+        except (RuntimeError, OSError) as exc:
+            log.debug(f"Error closing RTCPeerConnection: {exc}")
         rtc_peers.discard(pc)
         try:
             track.stop()
-        except Exception:
-            pass
+        except (RuntimeError, ValueError) as exc:
+            log.debug(f"Error stopping JunoAudioTrack: {exc}")
+        if retained:
+            await asyncio.to_thread(audio.release_capture)
+
+
+# Mount built frontend only when present, after all API and WebSocket routes
+WEB_DIST_DIR = Path(__file__).resolve().parent.parent / "web" / "dist"
+if (WEB_DIST_DIR / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=str(WEB_DIST_DIR), html=True), name="web")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.getenv("JUNO_HOST", "0.0.0.0")
+    port = int(os.getenv("JUNO_PORT", "8000"))
+    uvicorn.run(app, host=host, port=port)

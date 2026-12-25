@@ -1,0 +1,93 @@
+{
+  "hardware_probe": {
+    "midi_ports": [],
+    "midi_connected": false,
+    "audio_devices_count": 2,
+    "audio_device_names": [
+      "0: MacBook Pro Microphone (in=1 out=0)",
+      "1: MacBook Pro Speakers (in=0 out=2)"
+    ],
+    "select_input_device_index_result": 0,
+    "default_alsa_config": "hw:2,0"
+  },
+  "patches_and_prompts": {
+    "total_patches": 2,
+    "category_count": 16,
+    "patch_load_ms": 0.0,
+    "pad_warm_matches": 2,
+    "search_ms": 0.38,
+    "available_genres_count": 31,
+    "genres_with_chord_files": 15,
+    "genres_with_melody_files": 11,
+    "chord_example_counts_sample": {
+      "rnb": 25,
+      "jazz": 25,
+      "lofi": 25,
+      "ambient": 25,
+      "dark": 25,
+      "gospel": 25
+    },
+    "melody_example_counts_sample": {
+      "rnb": 25,
+      "jazz": 10,
+      "lofi": 25,
+      "ambient": 10,
+      "dark": 10,
+      "gospel": 10
+    },
+    "system_prompt_chars": {
+      "bass": 982,
+      "pad": 1248,
+      "lead": 1909
+    }
+  },
+  "note_to_midi_probe": {
+    "C4": 60,
+    "Db4": 61,
+    "F#3": 54,
+    "Cb4": 59,
+    "B#3": 60,
+    "Cbb4": 58,
+    "Dbb4": 48,
+    "E##4": 66,
+    "c4": "ERROR: Invalid note name: c4",
+    " C4 ": "ERROR: Invalid note name:  C4 ",
+    "C9": 120,
+    "G9": 127
+  },
+  "midi_export_probe": {
+    "midi_bytes": 406,
+    "type": 1,
+    "ticks_per_beat": 480,
+    "track_count": 4,
+    "length_seconds": 10.567,
+    "expected_sample_seconds": 10.667,
+    "note_on_count": 33,
+    "note_off_count": 33,
+    "balanced_note_events": true
+  },
+  "audio_render_metrics": {
+    "file": "/Users/luke/.gemini/antigravity/brain/2174822d-c7b8-4481-92b7-0dfe13b8c2c9/scratch/juno_before_preview.wav",
+    "size_bytes": 2075688,
+    "sample_rate": 44100,
+    "channels": 2,
+    "sample_width_bytes": 2,
+    "frames": 518911,
+    "duration_seconds": 11.767,
+    "peak_linear": 0.37711,
+    "peak_dbfs": -8.47,
+    "rms_dbfs": -20.03,
+    "dc_offset": [
+      -2e-06,
+      -2e-06
+    ],
+    "clipped_samples": 0,
+    "non_finite_samples": 0,
+    "silence_ratio": 0.03,
+    "stereo_correlation": 0.776
+  },
+  "wav_header_check": {
+    "wav_bytes_len": 2075688,
+    "valid_riff_header": true
+  }
+}

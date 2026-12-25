@@ -1,0 +1,191 @@
+{
+  "label": "before",
+  "frontend_url": "http://127.0.0.1:18201",
+  "backend_url": "http://127.0.0.1:18202",
+  "console_messages": [
+    {
+      "type": "debug",
+      "text": "[vite] connecting..."
+    },
+    {
+      "type": "debug",
+      "text": "[vite] connected."
+    },
+    {
+      "type": "info",
+      "text": "%cDownload the React DevTools for a better development experience: https://react.dev/link/react-devtools font-weight:bold"
+    },
+    {
+      "type": "warning",
+      "text": "WebSocket connection to 'ws://127.0.0.1:18202/ws' failed: WebSocket is closed before the connection is established."
+    },
+    {
+      "type": "error",
+      "text": "Access to fetch at 'http://127.0.0.1:18202/api/llm/config' from origin 'http://127.0.0.1:18201' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: net::ERR_FAILED"
+    },
+    {
+      "type": "error",
+      "text": "TypeError: Failed to fetch\n    at http://127.0.0.1:18201/src/App.tsx:106:5\n    at Object.react_stack_bottom_frame (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:18565:20)\n    at runWithFiberInDEV (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:995:72)\n    at commitHookEffectListMount (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9409:163)\n    at commitHookPassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9463:60)\n    at commitPassiveMountOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11038:29)\n    at recursivelyTraversePassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11008:13)\n    at commitPassiveMountOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11199:13)\n    at recursivelyTraversePassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11008:13)\n    at commitPassiveMountOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11064:13)"
+    },
+    {
+      "type": "error",
+      "text": "Access to fetch at 'http://127.0.0.1:18202/api/sounds/current' from origin 'http://127.0.0.1:18201' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: net::ERR_FAILED"
+    },
+    {
+      "type": "error",
+      "text": "TypeError: Failed to fetch\n    at http://127.0.0.1:18201/src/App.tsx:414:5\n    at Object.react_stack_bottom_frame (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:18565:20)\n    at runWithFiberInDEV (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:995:72)\n    at commitHookEffectListMount (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9409:163)\n    at commitHookPassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9463:60)\n    at commitPassiveMountOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11038:29)\n    at recursivelyTraversePassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11008:13)\n    at commitPassiveMountOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11199:13)\n    at recursivelyTraversePassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11008:13)\n    at commitPassiveMountOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11064:13)"
+    },
+    {
+      "type": "error",
+      "text": "Access to fetch at 'http://127.0.0.1:18202/api/llm/config' from origin 'http://127.0.0.1:18201' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: net::ERR_FAILED"
+    },
+    {
+      "type": "error",
+      "text": "TypeError: Failed to fetch\n    at http://127.0.0.1:18201/src/App.tsx:106:5\n    at Object.react_stack_bottom_frame (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:18565:20)\n    at runWithFiberInDEV (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:995:72)\n    at commitHookEffectListMount (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9409:163)\n    at commitHookPassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9463:60)\n    at reconnectPassiveEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11271:13)\n    at recursivelyTraverseReconnectPassiveEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11238:11)\n    at reconnectPassiveEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11315:13)\n    at doubleInvokeEffectsOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:13337:135)\n    at runWithFiberInDEV (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:995:72)"
+    },
+    {
+      "type": "error",
+      "text": "Access to fetch at 'http://127.0.0.1:18202/api/sounds/current' from origin 'http://127.0.0.1:18201' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: net::ERR_FAILED"
+    },
+    {
+      "type": "error",
+      "text": "TypeError: Failed to fetch\n    at http://127.0.0.1:18201/src/App.tsx:414:5\n    at Object.react_stack_bottom_frame (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:18565:20)\n    at runWithFiberInDEV (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:995:72)\n    at commitHookEffectListMount (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9409:163)\n    at commitHookPassiveMountEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:9463:60)\n    at reconnectPassiveEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11271:13)\n    at recursivelyTraverseReconnectPassiveEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11238:11)\n    at reconnectPassiveEffects (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:11315:13)\n    at doubleInvokeEffectsOnFiber (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:13337:135)\n    at runWithFiberInDEV (http://127.0.0.1:18201/node_modules/.vite/deps/react-dom_client.js?v=39cd899d:995:72)"
+    },
+    {
+      "type": "log",
+      "text": "Connected to server"
+    }
+  ],
+  "page_errors": [],
+  "failed_requests": [
+    {
+      "url": "http://127.0.0.1:18202/api/llm/config",
+      "method": "GET",
+      "failure": "net::ERR_FAILED"
+    },
+    {
+      "url": "http://127.0.0.1:18202/api/sounds/current",
+      "method": "GET",
+      "failure": "net::ERR_FAILED"
+    },
+    {
+      "url": "http://127.0.0.1:18202/api/llm/config",
+      "method": "GET",
+      "failure": "net::ERR_FAILED"
+    },
+    {
+      "url": "http://127.0.0.1:18202/api/sounds/current",
+      "method": "GET",
+      "failure": "net::ERR_FAILED"
+    }
+  ],
+  "http_errors": [],
+  "api_checks": {
+    "/api/health": {
+      "status": 200,
+      "keys": [
+        "status",
+        "midi_connected",
+        "midi_ports",
+        "audio_device"
+      ],
+      "sample": {
+        "status": "ok",
+        "midi_connected": false,
+        "midi_ports": [],
+        "audio_device": "hw:2,0"
+      }
+    },
+    "/api/llm/config": {
+      "status": 200,
+      "keys": [
+        "provider",
+        "model",
+        "available_providers",
+        "available_models",
+        "default_models"
+      ],
+      "sample": {
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5-20250929",
+        "available_providers": [
+          "anthropic",
+          "openai"
+        ],
+        "available_models": {
+          "anthropic": [
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-5-20251101",
+            "claude-haiku-4-5-20251001"
+          ],
+          "openai": [
+            "gpt-5.2-2025-12-11",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4o",
+            "o3",
+            "o4-mini"
+          ]
+        },
+        "default_models": {
+          "anthropic": "claude-sonnet-4-5-20250929",
+          "openai": "gpt-5.2-2025-12-11"
+        }
+      }
+    },
+    "/api/sounds/current": {
+      "status": 200,
+      "keys": [
+        "bass",
+        "pad",
+        "lead"
+      ],
+      "sample": {
+        "bass": null,
+        "pad": null,
+        "lead": null
+      }
+    },
+    "/api/patches?sound_type=pad&limit=5": {
+      "status": 200,
+      "keys": [
+        "patches",
+        "total",
+        "categories",
+        "subcategories"
+      ],
+      "sample": {
+        "total": 956,
+        "returned": 5
+      }
+    }
+  },
+  "ui_interactions": [
+    "filled prompt textarea"
+  ],
+  "screenshots": [
+    "/Users/luke/.gemini/antigravity/brain/2174822d-c7b8-4481-92b7-0dfe13b8c2c9/before_juno_ui.png"
+  ],
+  "page_title": "web",
+  "visible_buttons": [
+    "\u2699",
+    "Start Creating"
+  ],
+  "body_text_excerpt": "JUNO\n\u2699\n1\nDescribe\n2\nChords\n3\nMelody\n4\nBass\n5\nExport\nWhat do you want to create?\nKEY\nC major\nC minor\nD major\nD minor\nE major\nE minor\nF major\nF minor\nG major\nG minor\nA major\nA minor\nBb major\nBb minor\nEb major\nEb minor\nBPM\nBARS\n2\n4\n8\n16\nStart Creating"
+}

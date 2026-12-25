@@ -1,99 +1,82 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import './App.css'
+import { WS_URL } from './config'
+import {
+  FAVORITES_STORAGE_KEY,
+  KEYS,
+  RECENTS_STORAGE_KEY,
+  STEPS,
+  VIBE_PRESETS,
+} from './constants'
 import { useAudioStream } from './hooks/useAudioStream'
+import {
+  exportAudio as exportAudioApi,
+  exportMidi as exportMidiApi,
+  fetchHealth,
+  fetchLlmConfig,
+  fetchPatches,
+  generateLayer as generateLayerApi,
+  getCurrentSounds,
+  improveLayers as improveLayersApi,
+  playSample,
+  previewPatch as previewPatchApi,
+  selectPatch as selectPatchApi,
+  startSession as startSessionApi,
+  stopSample,
+  updateLlmConfig as updateLlmConfigApi,
+} from './services/api'
+import type {
+  HealthStatus,
+  LLMConfig,
+  Patch,
+  PatchCategory,
+  Sample,
+  SoundType,
+  Step,
+  VibePreset,
+} from './types'
 
-interface Note {
-  pitch: string | string[]
-  start: number
-  duration: number
-  velocity: number
-}
+type WsStatus = 'connecting' | 'connected' | 'reconnecting'
 
-interface Layer {
-  id: string
-  name: string
-  sound: 'bass' | 'pad' | 'lead'
-  notes: Note[]
-  muted: boolean
-  volume: number
-  patch_id?: string
-  patch_name?: string
-}
+const SOUND_CHANNELS: SoundType[] = ['pad', 'lead', 'bass']
+const PATCH_LIMIT = 60
 
-interface Patch {
-  id: string
-  name: string
-  category: string
-  sub_category?: string | null
-  bank_msb: number
-  bank_lsb: number
-  program: number
-  tags: string[]
-}
-
-interface PatchCategory {
-  id: string
-  name: string
-  count: number
-}
-
-interface Sample {
-  id: string
-  name: string
-  prompt: string
-  key: string
-  bpm: number
-  bars: number
-  layers: Layer[]
-}
-
-interface LLMConfig {
-  provider: string
-  model: string
-  available_providers: string[]
-  available_models: Record<string, string[]>
-  default_models: Record<string, string>
-}
-
-type Step = 'setup' | 'pad' | 'lead' | 'bass' | 'complete'
-
-const STEPS: { id: Step; label: string; sound?: 'pad' | 'lead' | 'bass' }[] = [
-  { id: 'setup', label: '1. Describe' },
-  { id: 'pad', label: '2. Chords', sound: 'pad' },
-  { id: 'lead', label: '3. Melody', sound: 'lead' },
-  { id: 'bass', label: '4. Bass', sound: 'bass' },
-  { id: 'complete', label: '5. Export' },
-]
-
-const KEYS = [
-  'C major', 'C minor', 'D major', 'D minor',
-  'E major', 'E minor', 'F major', 'F minor',
-  'G major', 'G minor', 'A major', 'A minor',
-  'Bb major', 'Bb minor', 'Eb major', 'Eb minor',
-]
-
-// Use relative URLs when served from same origin (Pi), otherwise use env vars
-const API_URL = (() => {
-  if (import.meta.env.VITE_API_URL) return import.meta.env.VITE_API_URL
-  const { hostname, port, protocol } = window.location
-  if (port === '5173' || port === '3000') {
-    return `${protocol}//${hostname}:8000`
+function readStoredIdList(storageKey: string): string[] {
+  try {
+    const raw = localStorage.getItem(storageKey)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string')
+  } catch {
+    return []
   }
-  return ''
-})()
-const WS_URL = (() => {
-  if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL
-  if (API_URL) {
-    try {
-      const api = new URL(API_URL, window.location.origin)
-      const wsProto = api.protocol === 'https:' ? 'wss:' : 'ws:'
-      return `${wsProto}//${api.host}`
-    } catch {
-      // Fall through to same-origin
-    }
+}
+
+function isSoundType(value: unknown): value is SoundType {
+  return value === 'pad' || value === 'lead' || value === 'bass'
+}
+
+function formatPromptPreview(text: string): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= 50) return trimmed
+  return `${trimmed.slice(0, 50).trimEnd()}...`
+}
+
+function triggerBase64Download(base64Data: string, mimeType: string, filename: string) {
+  const bytes = atob(base64Data)
+  const buffer = new Uint8Array(bytes.length)
+  for (let i = 0; i < bytes.length; i += 1) {
+    buffer[i] = bytes.charCodeAt(i)
   }
-  return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`
-})()
+  const blob = new Blob([buffer], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
+}
 
 function App() {
   const [step, setStep] = useState<Step>('setup')
@@ -105,12 +88,24 @@ function App() {
   const [sample, setSample] = useState<Sample | null>(null)
   const [loading, setLoading] = useState(false)
   const [playing, setPlaying] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [improving, setImproving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
+  const [health, setHealth] = useState<HealthStatus | null>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [llmConfig, setLlmConfig] = useState<LLMConfig | null>(null)
-  const [feedback, setFeedback] = useState<Record<string, string>>({ pad: '', lead: '', bass: '' })
-  const [improving, setImproving] = useState(false)
-  const [showSoundPicker, setShowSoundPicker] = useState<'bass' | 'pad' | 'lead' | null>(null)
+  const [settingsLoading, setSettingsLoading] = useState(false)
+  const [feedback, setFeedback] = useState<Record<SoundType, string>>({
+    pad: '',
+    lead: '',
+    bass: '',
+  })
+
+  // Sound Browser state
+  const [showSoundPicker, setShowSoundPicker] = useState<SoundType | null>(null)
+  const [catalogTotal, setCatalogTotal] = useState<number>(3487)
   const [patches, setPatches] = useState<Patch[]>([])
   const [patchTotal, setPatchTotal] = useState<number | null>(null)
   const [patchCategories, setPatchCategories] = useState<PatchCategory[]>([])
@@ -118,46 +113,71 @@ function App() {
   const [patchSearch, setPatchSearch] = useState('')
   const [patchCategory, setPatchCategory] = useState('')
   const [patchSubCategory, setPatchSubCategory] = useState('')
-  const [patchOffset, setPatchOffset] = useState(0)
   const [patchLoading, setPatchLoading] = useState(false)
+  const [patchError, setPatchError] = useState<string | null>(null)
+  const [previewingPatchId, setPreviewingPatchId] = useState<string | null>(null)
+  const [previewNotice, setPreviewNotice] = useState<string | null>(null)
   const [showAllSounds, setShowAllSounds] = useState(true)
-  const [favoritePatchIds, setFavoritePatchIds] = useState<string[]>([])
-  const [recentPatchIds, setRecentPatchIds] = useState<string[]>([])
+  const [favoritePatchIds, setFavoritePatchIds] = useState<string[]>(() =>
+    readStoredIdList(FAVORITES_STORAGE_KEY)
+  )
+  const [recentPatchIds, setRecentPatchIds] = useState<string[]>(() =>
+    readStoredIdList(RECENTS_STORAGE_KEY)
+  )
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false)
   const [showRecentOnly, setShowRecentOnly] = useState(false)
   const [sortMode, setSortMode] = useState<'az' | 'category'>('az')
-  const patchLimit = 60
-  const [currentSounds, setCurrentSounds] = useState<Record<string, Patch | null>>({ bass: null, pad: null, lead: null })
+  const [currentSounds, setCurrentSounds] = useState<Record<SoundType, Patch | null>>({
+    bass: null,
+    pad: null,
+    lead: null,
+  })
+
   const soundPickerListRef = useRef<HTMLDivElement | null>(null)
-  const FAVORITES_KEY = 'juno-favorite-patches'
-  const RECENTS_KEY = 'juno-recent-patches'
+  const patchAbortRef = useRef<AbortController | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
-  
-  // Audio streaming for real-time playback from Montage
-  const { startStreaming, stopStreaming } = useAudioStream(WS_URL)
+  const previewNoticeTimerRef = useRef<number | null>(null)
 
-  // Fetch LLM config on mount
-  useEffect(() => {
-    fetch(`${API_URL}/api/llm/config`)
-      .then(res => res.json())
-      .then(setLlmConfig)
-      .catch(console.error)
-  }, [])
+  const { startStreaming, stopStreaming, transport, bufferMs } = useAudioStream(WS_URL)
 
-  useEffect(() => {
-    try {
-      const favRaw = localStorage.getItem(FAVORITES_KEY)
-      if (favRaw) setFavoritePatchIds(JSON.parse(favRaw))
-      const recentRaw = localStorage.getItem(RECENTS_KEY)
-      if (recentRaw) setRecentPatchIds(JSON.parse(recentRaw))
-    } catch {
-      // Ignore storage errors
+  const refreshStudioMetadata = useCallback(async (signal?: AbortSignal) => {
+    const [healthRes, llmRes, soundsRes, catalogRes] = await Promise.allSettled([
+      fetchHealth(signal),
+      fetchLlmConfig(signal),
+      getCurrentSounds(signal),
+      fetchPatches('pad', { allSounds: true, limit: 1 }, signal),
+    ])
+
+    if (signal?.aborted) return
+    if (healthRes.status === 'fulfilled') {
+      setHealth(healthRes.value)
+    }
+    if (llmRes.status === 'fulfilled') {
+      setLlmConfig(llmRes.value)
+    }
+    if (soundsRes.status === 'fulfilled') {
+      setCurrentSounds({
+        bass: soundsRes.value.bass ?? null,
+        pad: soundsRes.value.pad ?? null,
+        lead: soundsRes.value.lead ?? null,
+      })
+    }
+    if (catalogRes.status === 'fulfilled' && typeof catalogRes.value.total === 'number' && catalogRes.value.total > 0) {
+      setCatalogTotal(catalogRes.value.total)
     }
   }, [])
 
+  // Hydrate studio status, LLM config, current sounds, and catalog total on mount
+  useEffect(() => {
+    const controller = new AbortController()
+    void refreshStudioMetadata(controller.signal)
+    return () => controller.abort()
+  }, [refreshStudioMetadata])
+
+  // Persist favorites and recents to localStorage
   useEffect(() => {
     try {
-      localStorage.setItem(FAVORITES_KEY, JSON.stringify(favoritePatchIds))
+      localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favoritePatchIds))
     } catch {
       // Ignore storage errors
     }
@@ -165,101 +185,209 @@ function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(RECENTS_KEY, JSON.stringify(recentPatchIds))
+      localStorage.setItem(RECENTS_STORAGE_KEY, JSON.stringify(recentPatchIds))
     } catch {
       // Ignore storage errors
     }
   }, [recentPatchIds])
 
-  const updateLlmConfig = async (provider?: string, model?: string) => {
-    try {
-      const res = await fetch(`${API_URL}/api/llm/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, model })
-      })
-      if (res.ok) {
-        const updated = await fetch(`${API_URL}/api/llm/config`).then(r => r.json())
-        setLlmConfig(updated)
+  // Cleanup preview notice timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (previewNoticeTimerRef.current !== null) {
+        window.clearTimeout(previewNoticeTimerRef.current)
       }
-    } catch (e) {
-      console.error('Failed to update LLM config:', e)
+    }
+  }, [])
+
+  // Main /ws connection with exponential-backoff reconnection
+  useEffect(() => {
+    let isMounted = true
+    let reconnectTimer: number | null = null
+    let backoffMs = 1000
+
+    const connect = () => {
+      if (!isMounted) return
+      const ws = new WebSocket(`${WS_URL}/ws`)
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        if (!isMounted || wsRef.current !== ws) {
+          ws.close()
+          return
+        }
+        backoffMs = 1000
+        setWsStatus('connected')
+        setError((prev) => (prev === 'Disconnected from server' ? null : prev))
+        void refreshStudioMetadata()
+      }
+
+      ws.onmessage = (event) => {
+        if (!isMounted || wsRef.current !== ws) return
+        try {
+          const data: unknown = JSON.parse(String(event.data))
+          if (!data || typeof data !== 'object' || !('type' in data)) return
+          const msg = data as {
+            type: string
+            sample?: Sample
+            channel?: unknown
+            patch?: Patch
+          }
+
+          if (msg.type === 'sample_updated' && msg.sample) {
+            setSample(msg.sample)
+            setLoading(false)
+          } else if (msg.type === 'playback_started') {
+            setPlaying(true)
+          } else if (msg.type === 'playback_complete' || msg.type === 'playback_stopped') {
+            setPlaying(false)
+            stopStreaming()
+          } else if (msg.type === 'patch_selected' && isSoundType(msg.channel) && msg.patch) {
+            const channel = msg.channel
+            const patch = msg.patch
+            setCurrentSounds((prev) => ({ ...prev, [channel]: patch }))
+          }
+        } catch (parseErr) {
+          console.warn('Ignored malformed WebSocket frame:', parseErr)
+        }
+      }
+
+      ws.onerror = () => {
+        if (!isMounted || wsRef.current !== ws) return
+        ws.close()
+      }
+
+      ws.onclose = () => {
+        if (!isMounted || wsRef.current !== ws) return
+        wsRef.current = null
+        setPlaying(false)
+        stopStreaming()
+        setWsStatus('reconnecting')
+        const delay = backoffMs
+        backoffMs = Math.min(15000, backoffMs * 2)
+        reconnectTimer = window.setTimeout(connect, delay)
+      }
+    }
+
+    connect()
+
+    return () => {
+      isMounted = false
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+      }
+      const active = wsRef.current
+      wsRef.current = null
+      if (active) {
+        active.onopen = null
+        active.onmessage = null
+        active.onerror = null
+        active.onclose = null
+        active.close()
+      }
+    }
+  }, [refreshStudioMetadata, stopStreaming])
+
+  const commitBpm = useCallback(
+    (rawValue: string): number => {
+      const parsed = parseInt(rawValue, 10)
+      let clamped = bpm
+      if (!Number.isNaN(parsed)) {
+        clamped = Math.max(40, Math.min(200, parsed))
+      }
+      setBpm(clamped)
+      setBpmInput(String(clamped))
+      return clamped
+    },
+    [bpm]
+  )
+
+  const handleUpdateLlmConfig = async (provider?: string, model?: string) => {
+    setSettingsLoading(true)
+    setError(null)
+    try {
+      const updated = await updateLlmConfigApi(provider, model)
+      setLlmConfig(updated)
+      setHealth((prev) =>
+        prev
+          ? { ...prev, llm_provider: updated.provider, llm_model: updated.model }
+          : prev
+      )
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to update LLM configuration')
+    } finally {
+      setSettingsLoading(false)
     }
   }
 
-  useEffect(() => {
-    let isMounted = true
-    const ws = new WebSocket(`${WS_URL}/ws`)
-    ws.onopen = () => {
-      if (!isMounted) return
-      console.log('Connected to server')
-      setError(null) // Clear any previous connection errors
+  const handleRetrySettings = async () => {
+    setSettingsLoading(true)
+    try {
+      await refreshStudioMetadata()
+    } finally {
+      setSettingsLoading(false)
     }
-    ws.onmessage = (event) => {
-      if (!isMounted) return
-      const data = JSON.parse(event.data)
-      if (data.type === 'sample_updated') {
-        setSample(data.sample)
-        setLoading(false)
-      } else if (data.type === 'playback_started') {
-        setPlaying(true)
-      } else if (data.type === 'playback_complete' || data.type === 'playback_stopped') {
-        setPlaying(false)
-        // Stop audio streaming when playback ends
-        stopStreaming()
-      }
-    }
-    ws.onclose = () => {
-      // Only show error if we're not intentionally closing
-      if (isMounted && wsRef.current === ws) {
-        setError('Disconnected from server')
-      }
-    }
-    wsRef.current = ws
-    return () => {
-      isMounted = false
-      wsRef.current = null
-      ws.close()
-    }
-  }, [stopStreaming])
+  }
 
-  const startSession = async () => {
-    if (!prompt.trim()) return
+  const handleApplyPreset = (preset: VibePreset) => {
+    setPrompt(preset.prompt)
+    setKey(preset.key)
+    setBpm(preset.bpm)
+    setBpmInput(String(preset.bpm))
+    setBars(preset.bars)
+  }
+
+  const handleStartSession = async () => {
+    const cleanPrompt = prompt.trim()
+    if (!cleanPrompt) return
+    const syncedBpm = commitBpm(bpmInput)
+
     setLoading(true)
     setError(null)
     try {
-      const res = await fetch(`${API_URL}/api/session/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, key, bpm, bars })
-      })
-      if (!res.ok) throw new Error((await res.json()).detail)
-      const data = await res.json()
-      setSample(data.sample)
+      const nextSample = await startSessionApi(cleanPrompt, key, syncedBpm, bars)
+      setSample(nextSample)
       setStep('pad')
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Failed to start')
+      setError(e instanceof Error ? e.message : 'Failed to start session')
     } finally {
       setLoading(false)
     }
   }
 
-  const generateLayer = async (sound: 'pad' | 'lead' | 'bass', isRedo = false) => {
-    // Stop playback first if regenerating
+  const stop = useCallback(async () => {
+    try {
+      await stopSample()
+    } catch (e) {
+      console.error('Stop failed:', e)
+    } finally {
+      stopStreaming()
+      setPlaying(false)
+    }
+  }, [stopStreaming])
+
+  const play = async (layers?: SoundType[]) => {
+    setError(null)
+    try {
+      await startStreaming()
+      await playSample(layers)
+    } catch (e: unknown) {
+      console.error('Play failed:', e)
+      setError(e instanceof Error ? e.message : 'Playback failed')
+      setPlaying(false)
+      stopStreaming()
+    }
+  }
+
+  const handleGenerateLayer = async (sound: SoundType, isRedo = false) => {
     if (isRedo && playing) {
       await stop()
     }
     setLoading(true)
     setError(null)
     try {
-      const res = await fetch(`${API_URL}/api/session/generate-layer`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sound })
-      })
-      if (!res.ok) throw new Error((await res.json()).detail)
-      const data = await res.json()
-      setSample(data.sample)
+      const updated = await generateLayerApi(sound)
+      setSample(updated)
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Generation failed')
     } finally {
@@ -267,181 +395,253 @@ function App() {
     }
   }
 
-  const play = async (layers?: string[]) => {
+  const handleExportMidi = async () => {
+    setError(null)
     try {
-      // Start audio streaming BEFORE playback so we don't miss any audio
-      await startStreaming()
-      
-      await fetch(`${API_URL}/api/play`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(layers || null)
-      })
-    } catch (e) {
-      console.error('Play failed:', e)
-      stopStreaming()
+      const data = await exportMidiApi()
+      triggerBase64Download(data.data, 'audio/midi', data.filename)
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'MIDI export failed')
     }
   }
 
-  const stop = async () => {
-    try {
-      await fetch(`${API_URL}/api/stop`, { method: 'POST' })
-      stopStreaming()
-    } catch (e) {
-      console.error('Stop failed:', e)
-    }
-  }
-
-  const exportMidi = async () => {
-    try {
-      const res = await fetch(`${API_URL}/api/export`)
-      const data = await res.json()
-      const bytes = atob(data.data)
-      const buffer = new Uint8Array(bytes.length)
-      for (let i = 0; i < bytes.length; i++) buffer[i] = bytes.charCodeAt(i)
-      const blob = new Blob([buffer], { type: 'audio/midi' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = data.filename
-      a.click()
-      URL.revokeObjectURL(url)
-    } catch (e) {
-      console.error('Export failed:', e)
-    }
-  }
-
-  const [exporting, setExporting] = useState(false)
-
-  const exportAudio = async () => {
+  const handleExportAudio = async () => {
     setExporting(true)
     setError(null)
     try {
-      const res = await fetch(`${API_URL}/api/export/audio`)
-      if (!res.ok) throw new Error((await res.json()).detail)
-      const data = await res.json()
-      const bytes = atob(data.data)
-      const buffer = new Uint8Array(bytes.length)
-      for (let i = 0; i < bytes.length; i++) buffer[i] = bytes.charCodeAt(i)
-      const blob = new Blob([buffer], { type: 'audio/wav' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = data.filename
-      a.click()
-      URL.revokeObjectURL(url)
-    } catch (e) {
-      console.error('Audio export failed:', e)
+      const data = await exportAudioApi()
+      triggerBase64Download(data.data, 'audio/wav', data.filename)
+    } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Audio export failed')
     } finally {
       setExporting(false)
     }
   }
 
-  const improveLayers = async () => {
-    // Check if any feedback provided
-    const hasFeedback = Object.values(feedback).some(f => f.trim())
+  const handleImproveLayers = async () => {
+    const hasFeedback = SOUND_CHANNELS.some((ch) => feedback[ch].trim().length > 0)
     if (!hasFeedback) {
-      setError('Please provide feedback for at least one layer')
+      setError('Enter feedback for at least one layer before improving.')
       return
     }
 
-    if (playing) await stop()
+    if (playing) {
+      await stop()
+    }
 
     setImproving(true)
     setError(null)
     try {
-      const res = await fetch(`${API_URL}/api/session/improve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ feedback })
-      })
-      if (!res.ok) throw new Error((await res.json()).detail)
-      const data = await res.json()
-      setSample(data.sample)
-      setFeedback({ pad: '', lead: '', bass: '' }) // Clear feedback after success
-    } catch (e) {
-      console.error('Improve failed:', e)
-      setError(e instanceof Error ? e.message : 'Failed to improve')
+      const updated = await improveLayersApi(feedback)
+      setSample(updated)
+      setFeedback({ pad: '', lead: '', bass: '' })
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to improve layers')
     } finally {
       setImproving(false)
     }
   }
 
-  const getLayer = (sound: string) => sample?.layers.find(l => l.sound === sound)
-
-  // Sound selection functions
-  const fetchPatches = useCallback(async (soundType: string, append = false, offsetOverride?: number) => {
-    try {
-      setPatchLoading(true)
-      const offset = typeof offsetOverride === 'number' ? offsetOverride : append ? patchOffset : 0
-      const params = new URLSearchParams({ sound_type: soundType })
-      if (patchSearch.trim()) params.set('search', patchSearch.trim())
-      if (patchCategory) params.set('category', patchCategory)
-      if (patchSubCategory) params.set('sub_category', patchSubCategory)
-      if (showAllSounds) params.set('all_sounds', 'true')
-      params.set('limit', String(patchLimit))
-      params.set('offset', String(offset))
-      const res = await fetch(`${API_URL}/api/patches?${params.toString()}`)
-      const data = await res.json()
-      setPatchCategories(data.categories || [])
-      setPatchSubcategories(data.subcategories || [])
-      setPatchTotal(data.total ?? null)
-      setPatches(prev => (append ? [...prev, ...data.patches] : data.patches))
-    } catch (e) {
-      console.error('Failed to fetch patches:', e)
-    } finally {
-      setPatchLoading(false)
+  const handleRestart = async () => {
+    if (playing) {
+      await stop()
     }
-  }, [patchCategory, patchOffset, patchSearch, patchSubCategory, showAllSounds])
+    setSample(null)
+    setStep('setup')
+    setPrompt('')
+    setFeedback({ pad: '', lead: '', bass: '' })
+    setError(null)
+  }
 
-  const openSoundPicker = useCallback((soundType: 'bass' | 'pad' | 'lead') => {
+  const getLayer = (sound: SoundType) => sample?.layers.find((l) => l.sound === sound)
+
+  const isStepUnlocked = useCallback(
+    (target: Step): boolean => {
+      if (target === 'setup') return true
+      if (!sample) return false
+      if (target === 'pad') return true
+      const hasPad = sample.layers.some((l) => l.sound === 'pad')
+      const hasLead = sample.layers.some((l) => l.sound === 'lead')
+      const hasBass = sample.layers.some((l) => l.sound === 'bass')
+      if (target === 'lead') return hasPad || hasLead || hasBass
+      if (target === 'bass') return hasLead || hasBass
+      return sample.layers.length > 0
+    },
+    [sample]
+  )
+
+  const resumeStepTarget = useMemo<Step | null>(() => {
+    if (!sample) return null
+    const hasPad = sample.layers.some((l) => l.sound === 'pad')
+    const hasLead = sample.layers.some((l) => l.sound === 'lead')
+    const hasBass = sample.layers.some((l) => l.sound === 'bass')
+    if (hasBass) return 'complete'
+    if (hasLead) return 'bass'
+    if (hasPad) return 'lead'
+    return 'pad'
+  }, [sample])
+
+  const handleStepSelect = async (target: Step) => {
+    if (!isStepUnlocked(target) || target === step) return
+    if (playing) {
+      await stop()
+    }
+    setStep(target)
+  }
+
+  const nextStep = async () => {
+    if (playing) {
+      await stop()
+    }
+    const order: Step[] = ['setup', 'pad', 'lead', 'bass', 'complete']
+    const idx = order.indexOf(step)
+    if (idx < order.length - 1) {
+      setStep(order[idx + 1])
+    }
+  }
+
+  // Sound Picker fetching (explicit offset avoids reset loop on Load More)
+  const loadPatches = useCallback(
+    async (soundType: SoundType, offset: number, append: boolean) => {
+      if (patchAbortRef.current) {
+        patchAbortRef.current.abort()
+      }
+      const controller = new AbortController()
+      patchAbortRef.current = controller
+
+      setPatchLoading(true)
+      setPatchError(null)
+      try {
+        const data = await fetchPatches(
+          soundType,
+          {
+            search: patchSearch.trim() || undefined,
+            category: patchCategory || undefined,
+            subCategory: patchSubCategory || undefined,
+            allSounds: showAllSounds,
+            limit: PATCH_LIMIT,
+            offset,
+          },
+          controller.signal
+        )
+        if (controller.signal.aborted) return
+
+        setPatchCategories(data.categories || [])
+        setPatchSubcategories(data.subcategories || [])
+        setPatchTotal(typeof data.total === 'number' ? data.total : null)
+        if (showAllSounds && !patchSearch.trim() && !patchCategory && !patchSubCategory && data.total > 0) {
+          setCatalogTotal(data.total)
+        }
+        setPatches((prev) => (append ? [...prev, ...data.patches] : data.patches))
+      } catch (e: unknown) {
+        if (e instanceof DOMException && e.name === 'AbortError') return
+        console.error('Failed to fetch patches:', e)
+        setPatchError(e instanceof Error ? e.message : 'Unable to load sounds right now.')
+      } finally {
+        if (!controller.signal.aborted) {
+          setPatchLoading(false)
+        }
+      }
+    },
+    [patchCategory, patchSearch, patchSubCategory, showAllSounds]
+  )
+
+  const closeSoundPicker = useCallback(() => {
+    if (patchAbortRef.current) {
+      patchAbortRef.current.abort()
+      patchAbortRef.current = null
+    }
+    setShowSoundPicker(null)
+    setPatchError(null)
+    setPreviewNotice(null)
+  }, [])
+
+  const openSoundPicker = useCallback((soundType: SoundType) => {
     setShowSoundPicker(soundType)
     setPatchSearch('')
     setPatchCategory('')
     setPatchSubCategory('')
-    setPatchOffset(0)
+    setPatchError(null)
+    setPreviewNotice(null)
   }, [])
 
+  // Debounced reload when Sound Picker filter or channel changes
   useEffect(() => {
     if (!showSoundPicker) return
-    const timeout = setTimeout(() => {
-      setPatchOffset(0)
-      fetchPatches(showSoundPicker, false)
-    }, 200)
-    return () => clearTimeout(timeout)
-  }, [fetchPatches, showSoundPicker, patchSearch, patchCategory, patchSubCategory, showAllSounds])
+    const timeout = window.setTimeout(() => {
+      void loadPatches(showSoundPicker, 0, false)
+    }, 180)
+    return () => {
+      window.clearTimeout(timeout)
+    }
+  }, [loadPatches, showSoundPicker])
+
+  // Escape-to-close for Sound Browser dialog
+  useEffect(() => {
+    if (!showSoundPicker) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        closeSoundPicker()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [closeSoundPicker, showSoundPicker])
 
   const loadMorePatches = useCallback(() => {
     if (!showSoundPicker || patchLoading) return
-    const nextOffset = patchOffset + patchLimit
-    setPatchOffset(nextOffset)
-    fetchPatches(showSoundPicker, true, nextOffset)
-  }, [fetchPatches, patchLimit, patchLoading, patchOffset, showSoundPicker])
+    void loadPatches(showSoundPicker, patches.length, true)
+  }, [loadPatches, patchLoading, patches.length, showSoundPicker])
 
-  const selectPatch = async (patch: Patch) => {
+  const showTransientPreviewNotice = useCallback((message: string) => {
+    setPreviewNotice(message)
+    if (previewNoticeTimerRef.current !== null) {
+      window.clearTimeout(previewNoticeTimerRef.current)
+    }
+    previewNoticeTimerRef.current = window.setTimeout(() => {
+      setPreviewNotice(null)
+      previewNoticeTimerRef.current = null
+    }, 3500)
+  }, [])
+
+  const handleSelectPatch = async (patch: Patch) => {
     if (!showSoundPicker) return
+    setPatchError(null)
     try {
-      await fetch(`${API_URL}/api/sound/${showSoundPicker}/select`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ patch_id: patch.id })
-      })
-      setCurrentSounds(prev => ({ ...prev, [showSoundPicker]: patch }))
-      setRecentPatchIds(prev => {
-        const next = [patch.id, ...prev.filter(id => id !== patch.id)].slice(0, 24)
-        return next
-      })
-      setShowSoundPicker(null)
-    } catch (e) {
-      console.error('Select failed:', e)
+      const result = await selectPatchApi(showSoundPicker, patch.id)
+      const chosen = result.patch ?? patch
+      setCurrentSounds((prev) => ({ ...prev, [showSoundPicker]: chosen }))
+      setRecentPatchIds((prev) => [chosen.id, ...prev.filter((id) => id !== chosen.id)].slice(0, 24))
+      closeSoundPicker()
+    } catch (e: unknown) {
+      setPatchError(e instanceof Error ? e.message : 'Failed to select patch')
+    }
+  }
+
+  const handlePreviewPatch = async (patch: Patch) => {
+    if (!showSoundPicker) return
+    setPreviewingPatchId(patch.id)
+    setPatchError(null)
+    try {
+      const result = await previewPatchApi(showSoundPicker, patch.id)
+      if (result.midi_applied === false) {
+        showTransientPreviewNotice(`"${patch.name}" selected for browse mode (connect MONTAGE M to audition audio).`)
+      } else {
+        showTransientPreviewNotice(`Auditioned "${patch.name}" on ${showSoundPicker.toUpperCase()}.`)
+      }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Preview unavailable'
+      showTransientPreviewNotice(msg)
+    } finally {
+      setPreviewingPatchId(null)
     }
   }
 
   const toggleFavorite = (patchId: string) => {
-    setFavoritePatchIds(prev => {
+    setFavoritePatchIds((prev) => {
       if (prev.includes(patchId)) {
-        return prev.filter(id => id !== patchId)
+        return prev.filter((id) => id !== patchId)
       }
       return [patchId, ...prev].slice(0, 200)
     })
@@ -450,10 +650,10 @@ function App() {
   const visiblePatches = useMemo(() => {
     let list = patches
     if (showFavoritesOnly) {
-      list = list.filter(p => favoritePatchIds.includes(p.id))
+      list = list.filter((p) => favoritePatchIds.includes(p.id))
     }
     if (showRecentOnly) {
-      list = list.filter(p => recentPatchIds.includes(p.id))
+      list = list.filter((p) => recentPatchIds.includes(p.id))
     }
     if (sortMode === 'az') {
       list = [...list].sort((a, b) => a.name.localeCompare(b.name))
@@ -484,349 +684,709 @@ function App() {
     }
   }
 
-  // Fetch current sounds on mount
-  useEffect(() => {
-    fetch(`${API_URL}/api/sounds/current`)
-      .then(res => res.json())
-      .then(data => setCurrentSounds({ bass: data.bass, pad: data.pad, lead: data.lead }))
-      .catch(console.error)
-  }, [])
-
-  const currentStepInfo = STEPS.find(s => s.id === step)
+  const currentStepInfo = STEPS.find((s) => s.id === step)
   const currentSound = currentStepInfo?.sound
+  const defaultBrowseChannel: SoundType = currentSound ?? 'pad'
 
-  const nextStep = async () => {
-    // Stop playback before moving to next step
-    if (playing) {
-      await stop()
-    }
-    const order: Step[] = ['setup', 'pad', 'lead', 'bass', 'complete']
-    const idx = order.indexOf(step)
-    if (idx < order.length - 1) setStep(order[idx + 1])
-  }
+  const activeLlmLabel = llmConfig
+    ? `${llmConfig.provider} · ${llmConfig.model}`
+    : health?.llm_model
+      ? `${health.llm_provider ?? 'llm'} · ${health.llm_model}`
+      : 'LLM Offline'
+
+  const midiConnected = Boolean(health?.midi_connected)
+  const midiTitle = health?.midi_ports?.length
+    ? `MIDI ports: ${health.midi_ports.join(', ')}`
+    : 'No hardware MIDI ports detected'
 
   return (
     <div className="app">
-      <header>
-        <h1>JUNO</h1>
-        <button className="settings-btn" onClick={() => setShowSettings(!showSettings)}>
-          {showSettings ? '×' : '⚙'}
-        </button>
+      <header className="studio-header">
+        <div className="brand-block">
+          <div className="brand-title-row">
+            <span className="brand-led" aria-hidden="true" />
+            <h1>JUNO</h1>
+          </div>
+          <span className="brand-subtitle">AI Synth Composer · MONTAGE M</span>
+        </div>
+
+        <div className="header-actions">
+          <button
+            type="button"
+            className="sounds-header-btn"
+            onClick={() => openSoundPicker(defaultBrowseChannel)}
+          >
+            <span className="sounds-btn-label">Sounds</span>
+            <span className="sounds-btn-count">{catalogTotal.toLocaleString()}</span>
+          </button>
+          <button
+            type="button"
+            className={`settings-btn ${showSettings ? 'active' : ''}`}
+            onClick={() => setShowSettings((prev) => !prev)}
+            aria-label={showSettings ? 'Close LLM settings' : 'Open LLM settings'}
+            aria-expanded={showSettings}
+          >
+            {showSettings ? '×' : '⚙'}
+          </button>
+        </div>
       </header>
 
-      {/* Settings Panel */}
-      {showSettings && llmConfig && (
-        <div className="settings-panel">
-          <div className="settings-row">
-            <label>Provider</label>
-            <select
-              value={llmConfig.provider}
-              onChange={(e) => updateLlmConfig(e.target.value, undefined)}
+      {/* Studio Status Strip */}
+      <div className="status-strip" role="region" aria-label="Studio status">
+        <div className="status-pills">
+          <span className={`status-pill ws-${wsStatus}`}>
+            <span className="status-dot" aria-hidden="true" />
+            {wsStatus === 'connected' && 'Backend Live'}
+            {wsStatus === 'connecting' && 'Connecting...'}
+            {wsStatus === 'reconnecting' && 'Reconnecting...'}
+            {transport !== 'idle' && (
+              <span className="status-sub">
+                {transport === 'webrtc'
+                  ? 'WebRTC'
+                  : bufferMs !== null
+                    ? `WS ${bufferMs}ms`
+                    : 'WS Audio'}
+              </span>
+            )}
+          </span>
+
+          <span
+            className={`status-pill ${midiConnected ? 'midi-online' : 'midi-offline'}`}
+            title={midiTitle}
+          >
+            <span className="status-dot" aria-hidden="true" />
+            {midiConnected
+              ? 'MONTAGE Connected'
+              : 'Hardware Offline · Browse & Compose Mode'}
+          </span>
+
+          <button
+            type="button"
+            className="status-pill llm-pill"
+            onClick={() => setShowSettings((prev) => !prev)}
+            title="Click to configure AI provider and model"
+          >
+            <span className="status-tag">AI</span>
+            <span className="status-model">{activeLlmLabel}</span>
+          </button>
+        </div>
+
+        {playing && (
+          <button
+            type="button"
+            className="transport-stop-pill"
+            onClick={() => void stop()}
+            aria-label="Stop playback"
+          >
+            <span className="transport-pulse" aria-hidden="true" />
+            ■ Stop
+          </button>
+        )}
+      </div>
+
+      {/* Settings Drawer */}
+      {showSettings && (
+        <section className="settings-panel" aria-label="AI model settings">
+          {llmConfig ? (
+            <div className="settings-grid">
+              <div className="settings-row">
+                <label htmlFor="llm-provider-select">Provider</label>
+                <select
+                  id="llm-provider-select"
+                  value={llmConfig.provider}
+                  disabled={settingsLoading}
+                  onChange={(e) => void handleUpdateLlmConfig(e.target.value, undefined)}
+                >
+                  {llmConfig.available_providers.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="settings-row">
+                <label htmlFor="llm-model-select">Model</label>
+                <select
+                  id="llm-model-select"
+                  value={llmConfig.model}
+                  disabled={settingsLoading}
+                  onChange={(e) => void handleUpdateLlmConfig(undefined, e.target.value)}
+                >
+                  {(llmConfig.available_models[llmConfig.provider] || []).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          ) : (
+            <div className="settings-offline">
+              <div className="settings-offline-copy">
+                <strong>AI settings unavailable</strong>
+                <span>Could not load model configuration from the Juno server.</span>
+              </div>
+              <button
+                type="button"
+                className="settings-retry-btn"
+                onClick={() => void handleRetrySettings()}
+                disabled={settingsLoading}
+              >
+                {settingsLoading ? 'Checking...' : 'Retry'}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Progress Stepper */}
+      <nav className="progress" aria-label="Composition steps">
+        {STEPS.map((s, i) => {
+          const unlocked = isStepUnlocked(s.id)
+          const active = step === s.id
+          const currentIdx = STEPS.findIndex((x) => x.id === step)
+          const completed =
+            i < currentIdx ||
+            (s.sound ? Boolean(sample?.layers.some((l) => l.sound === s.sound)) : false)
+
+          return (
+            <button
+              key={s.id}
+              type="button"
+              className={`progress-step ${active ? 'active' : ''} ${completed && !active ? 'done' : ''}`}
+              disabled={!unlocked}
+              aria-current={active ? 'step' : undefined}
+              onClick={() => void handleStepSelect(s.id)}
             >
-              {llmConfig.available_providers.map(p => (
-                <option key={p} value={p}>{p}</option>
-              ))}
-            </select>
-          </div>
-          <div className="settings-row">
-            <label>Model</label>
-            <select
-              value={llmConfig.model}
-              onChange={(e) => updateLlmConfig(undefined, e.target.value)}
-            >
-              {llmConfig.available_models[llmConfig.provider]?.map(m => (
-                <option key={m} value={m}>{m}</option>
-              ))}
-            </select>
-          </div>
+              <span className="step-num">{i + 1}</span>
+              <span className="step-label">{s.label.split('. ')[1]}</span>
+            </button>
+          )
+        })}
+      </nav>
+
+      {error && (
+        <div className="error" role="alert">
+          <span className="error-text">{error}</span>
+          <button
+            type="button"
+            className="error-dismiss"
+            onClick={() => setError(null)}
+            aria-label="Dismiss error"
+          >
+            ×
+          </button>
         </div>
       )}
 
-      {/* Progress */}
-      <div className="progress">
-        {STEPS.map((s, i) => (
-          <div
-            key={s.id}
-            className={`progress-step ${step === s.id ? 'active' : ''} ${STEPS.findIndex(x => x.id === step) > i ? 'done' : ''}`}
-            onClick={() => {
-              const currentIdx = STEPS.findIndex(x => x.id === step)
-              if (i < currentIdx) setStep(s.id)
-            }}
-          >
-            <span className="step-num">{i + 1}</span>
-            <span className="step-label">{s.label.split('. ')[1]}</span>
-          </div>
-        ))}
-      </div>
+      <main>
+        {/* Step 1: Setup */}
+        {step === 'setup' && (
+          <section className="step-content">
+            {sample && resumeStepTarget && (
+              <div className="resume-banner">
+                <div className="resume-copy">
+                  <span className="resume-kicker">Active session</span>
+                  <span className="resume-summary">
+                    "{formatPromptPreview(sample.prompt)}" · {sample.key} · {sample.bpm} BPM
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="resume-btn"
+                  onClick={() => setStep(resumeStepTarget)}
+                >
+                  Resume →
+                </button>
+              </div>
+            )}
 
-      {error && <div className="error">{error}</div>}
-
-      {/* Step 1: Setup */}
-      {step === 'setup' && (
-        <section className="step-content">
-          <h2>What do you want to create?</h2>
-          <textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="Describe the vibe... e.g., 'Vangelis-style atmospheric piece with lush pads and soaring melody'"
-            rows={4}
-          />
-          <div className="settings">
-            <div className="setting">
-              <label>Key</label>
-              <select value={key} onChange={(e) => setKey(e.target.value)}>
-                {KEYS.map(k => <option key={k} value={k}>{k}</option>)}
-              </select>
+            <div className="step-heading">
+              <h2>What do you want to create?</h2>
+              <p className="step-sub">
+                Describe the mood, texture, or reference style. Juno composes chords, melody, and bass for MONTAGE M.
+              </p>
             </div>
-            <div className="setting">
-              <label>BPM</label>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={bpmInput}
-                onChange={(e) => {
-                  const val = e.target.value.replace(/[^0-9]/g, '')
-                  setBpmInput(val)
-                  const num = parseInt(val, 10)
-                  if (!isNaN(num) && num >= 40 && num <= 200) {
-                    setBpm(num)
-                  }
-                }}
-                onBlur={() => {
-                  const num = parseInt(bpmInput, 10)
-                  if (isNaN(num) || num < 40) {
-                    setBpm(40)
-                    setBpmInput('40')
-                  } else if (num > 200) {
-                    setBpm(200)
-                    setBpmInput('200')
-                  } else {
-                    setBpmInput(String(num))
-                  }
-                }}
-                onFocus={(e) => e.target.select()}
-                placeholder="40-200"
+
+            <div className="presets-section">
+              <span className="presets-label">Quick-start vibes</span>
+              <div className="presets-grid">
+                {VIBE_PRESETS.map((preset) => {
+                  const isSelected =
+                    prompt.trim() === preset.prompt &&
+                    key === preset.key &&
+                    bpm === preset.bpm &&
+                    bars === preset.bars
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`preset-chip ${isSelected ? 'selected' : ''}`}
+                      onClick={() => handleApplyPreset(preset)}
+                    >
+                      <span className="preset-title">{preset.title}</span>
+                      <span className="preset-subtitle">{preset.subtitle}</span>
+                      <span className="preset-meta">
+                        {preset.key} · {preset.bpm} BPM · {preset.bars} bars
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="prompt-field">
+              <label htmlFor="prompt-input" className="field-label">
+                Composition brief
+              </label>
+              <textarea
+                id="prompt-input"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Describe the vibe... e.g., 'Vangelis-style atmospheric piece with lush pads and soaring melody'"
+                rows={4}
               />
             </div>
-            <div className="setting">
-              <label>Bars</label>
-              <select value={bars} onChange={(e) => setBars(Number(e.target.value))}>
-                {[2, 4, 8, 16].map(b => <option key={b} value={b}>{b}</option>)}
-              </select>
-            </div>
-          </div>
-          <button onClick={startSession} disabled={loading || !prompt.trim()} className="primary-btn">
-            {loading ? 'Starting...' : 'Start Creating'}
-          </button>
-        </section>
-      )}
 
-      {/* Layer steps */}
-      {['pad', 'lead', 'bass'].includes(step) && sample && (
-        <section className="step-content">
-          <div className="sample-meta">
-            <span className="prompt-preview">"{sample.prompt.slice(0, 50)}..."</span>
-            <span>{sample.key}</span>
-            <span>{sample.bpm} BPM</span>
-            <span>{sample.bars} bars</span>
-          </div>
-
-          <h2>
-            {step === 'pad' && 'Step 2: Generate Chords'}
-            {step === 'lead' && 'Step 3: Generate Melody'}
-            {step === 'bass' && 'Step 4: Generate Bass'}
-          </h2>
-
-          <p className="hint">
-            {step === 'pad' && 'The pad creates the harmonic foundation.'}
-            {step === 'lead' && 'The melody plays on top of your chords.'}
-            {step === 'bass' && 'The bass locks in with chords and melody.'}
-          </p>
-
-          {/* Show previous layers */}
-          {sample.layers.length > 0 && (
-            <div className="layers-preview">
-              {sample.layers.map(layer => (
-                <div key={layer.id} className={`layer-chip ${layer.sound === currentSound ? 'current' : ''}`}>
-                  <span className="chip-sound">{layer.sound}</span>
-                  <span className="chip-name">{layer.name}</span>
-                  <button
-                    onClick={() => openSoundPicker(layer.sound)}
-                    className="chip-patch"
-                    title="Change sound"
-                  >
-                    {layer.patch_name || currentSounds[layer.sound]?.name || 'Default'}
-                  </button>
-                  <button onClick={() => play([layer.sound])} disabled={playing} className="chip-play">▶</button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Current layer */}
-          {currentSound && (
-            <div className="current-layer">
-              {!getLayer(currentSound) ? (
-                <button onClick={() => generateLayer(currentSound)} disabled={loading} className="generate-btn large">
-                  {loading ? 'Generating...' : `Generate ${currentSound.toUpperCase()}`}
-                </button>
-              ) : (
-                <div className={`layer-result ${loading ? 'regenerating' : ''}`}>
-                  {loading && <div className="regen-overlay">Regenerating...</div>}
-                  <div className="layer-info">
-                    <span className="layer-sound">{currentSound.toUpperCase()}</span>
-                    <span className="layer-name">{getLayer(currentSound)?.name}</span>
-                    <span className="layer-notes">{getLayer(currentSound)?.notes.length} notes</span>
-                  </div>
-                  <button
-                    onClick={() => openSoundPicker(currentSound)}
-                    className="sound-select-btn"
-                  >
-                    Sound: {getLayer(currentSound)?.patch_name || currentSounds[currentSound]?.name || 'Default'}
-                  </button>
-                  <div className="layer-actions">
-                    <button onClick={() => play([currentSound])} disabled={playing || loading} className="action-btn play">
-                      {playing ? '...' : '▶ Play'}
-                    </button>
-                    <button onClick={stop} disabled={!playing} className="action-btn stop">■</button>
-                    <button onClick={() => generateLayer(currentSound, true)} disabled={loading} className="action-btn regen">
-                      {loading ? '↻' : '↻ Redo'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Play all */}
-          {sample.layers.length > 1 && (
-            <button onClick={() => play()} disabled={playing} className="play-all-btn">
-              ▶ Play All Together
-            </button>
-          )}
-
-          {/* Next */}
-          {currentSound && getLayer(currentSound) && (
-            <button onClick={nextStep} className="next-btn">
-              {step === 'bass' ? 'Finish →' : 'Next →'}
-            </button>
-          )}
-        </section>
-      )}
-
-      {/* Complete */}
-      {step === 'complete' && sample && (
-        <section className="step-content complete">
-          <h2>Sample Complete!</h2>
-          <div className="sample-meta">
-            <span>{sample.key}</span>
-            <span>{sample.bpm} BPM</span>
-            <span>{sample.bars} bars</span>
-          </div>
-
-          <div className="final-layers">
-            {sample.layers.map(layer => (
-              <div key={layer.id} className="final-layer">
-                <span className="fl-sound">{layer.sound.toUpperCase()}</span>
-                <span className="fl-name">{layer.name}</span>
-                <button
-                  onClick={() => openSoundPicker(layer.sound)}
-                  className="fl-patch"
+            <div className="settings">
+              <div className="setting">
+                <label htmlFor="key-select">Key</label>
+                <select
+                  id="key-select"
+                  value={key}
+                  onChange={(e) => setKey(e.target.value)}
                 >
-                  {layer.patch_name || currentSounds[layer.sound]?.name || 'Default'}
-                </button>
-                <button onClick={() => play([layer.sound])} disabled={playing} className="fl-play">▶</button>
+                  {KEYS.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
               </div>
-            ))}
-          </div>
 
-          <div className="final-controls">
-            <button onClick={() => play()} disabled={playing || exporting || improving} className="big-btn play">
-              {playing ? 'Playing...' : '▶ Play All'}
-            </button>
-            <button onClick={stop} disabled={!playing} className="big-btn stop">■ Stop</button>
-          </div>
+              <div className="setting">
+                <label htmlFor="bpm-input">BPM</label>
+                <input
+                  id="bpm-input"
+                  type="text"
+                  inputMode="numeric"
+                  value={bpmInput}
+                  onChange={(e) => {
+                    const val = e.target.value.replace(/[^0-9]/g, '')
+                    setBpmInput(val)
+                    const num = parseInt(val, 10)
+                    if (!Number.isNaN(num) && num >= 40 && num <= 200) {
+                      setBpm(num)
+                    }
+                  }}
+                  onBlur={() => {
+                    commitBpm(bpmInput)
+                  }}
+                  onFocus={(e) => e.target.select()}
+                  placeholder="40–200"
+                />
+              </div>
 
-          {/* Improve Section */}
-          <div className="improve-section">
-            <h3>Improve with AI</h3>
-            <p className="improve-hint">Give feedback on each layer and let AI iterate on the patterns</p>
+              <div className="setting">
+                <label htmlFor="bars-select">Bars</label>
+                <select
+                  id="bars-select"
+                  value={bars}
+                  onChange={(e) => setBars(Number(e.target.value))}
+                >
+                  {[2, 4, 8, 16].map((b) => (
+                    <option key={b} value={b}>
+                      {b} bars
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
-            <div className="feedback-inputs">
-              {sample.layers.map(layer => (
-                <div key={layer.id} className="feedback-row">
-                  <label>{layer.sound.toUpperCase()}</label>
-                  <input
-                    type="text"
-                    placeholder={`e.g., "make it more ${layer.sound === 'pad' ? 'dramatic' : layer.sound === 'lead' ? 'melodic' : 'groovy'}"`}
-                    value={feedback[layer.sound] || ''}
-                    onChange={(e) => setFeedback(prev => ({ ...prev, [layer.sound]: e.target.value }))}
-                    disabled={improving}
-                  />
+            <div className="setup-footer">
+              <button
+                type="button"
+                onClick={() => void handleStartSession()}
+                disabled={loading || !prompt.trim()}
+                className="primary-btn"
+              >
+                {loading ? 'Starting Session...' : 'Start Creating'}
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* Layer Steps */}
+        {['pad', 'lead', 'bass'].includes(step) && sample && (
+          <section className="step-content">
+            <div className="sample-meta">
+              <span className="prompt-preview">"{formatPromptPreview(sample.prompt)}"</span>
+              <span>{sample.key}</span>
+              <span>{sample.bpm} BPM</span>
+              <span>{sample.bars} bars</span>
+            </div>
+
+            <h2>
+              {step === 'pad' && 'Step 2: Generate Chords'}
+              {step === 'lead' && 'Step 3: Generate Melody'}
+              {step === 'bass' && 'Step 4: Generate Bass'}
+            </h2>
+
+            <p className="hint">
+              {step === 'pad' && 'The pad creates the harmonic foundation.'}
+              {step === 'lead' && 'The melody plays on top of your chords.'}
+              {step === 'bass' && 'The bass locks in with chords and melody.'}
+            </p>
+
+            {/* Show generated layers */}
+            {sample.layers.length > 0 && (
+              <div className="layers-preview">
+                {sample.layers.map((layer) => (
+                  <div
+                    key={layer.id}
+                    className={`layer-chip ${layer.sound === currentSound ? 'current' : ''}`}
+                  >
+                    <span className="chip-sound">{layer.sound}</span>
+                    <span className="chip-name">{layer.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => openSoundPicker(layer.sound)}
+                      className="chip-patch"
+                      title="Change MONTAGE M sound"
+                    >
+                      {layer.patch_name || currentSounds[layer.sound]?.name || 'Default Sound'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void play([layer.sound])}
+                      disabled={playing}
+                      className="chip-play"
+                      aria-label={`Play ${layer.sound} layer`}
+                    >
+                      ▶
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Current layer */}
+            {currentSound && (
+              <div className="current-layer">
+                {!getLayer(currentSound) ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateLayer(currentSound)}
+                    disabled={loading}
+                    className="generate-btn large"
+                  >
+                    {loading ? 'Generating...' : `Generate ${currentSound.toUpperCase()}`}
+                  </button>
+                ) : (
+                  <div className={`layer-result ${loading ? 'regenerating' : ''}`}>
+                    {loading && <div className="regen-overlay">Regenerating...</div>}
+                    <div className="layer-info">
+                      <span className="layer-sound">{currentSound.toUpperCase()}</span>
+                      <span className="layer-name">{getLayer(currentSound)?.name}</span>
+                      <span className="layer-notes">
+                        {getLayer(currentSound)?.notes.length} notes
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openSoundPicker(currentSound)}
+                      className="sound-select-btn"
+                    >
+                      <span className="sound-select-label">Patch</span>
+                      <span className="sound-select-value">
+                        {getLayer(currentSound)?.patch_name ||
+                          currentSounds[currentSound]?.name ||
+                          'Default Sound'}
+                      </span>
+                      <span className="sound-select-action">Browse</span>
+                    </button>
+                    <div className="layer-actions">
+                      <button
+                        type="button"
+                        onClick={() => void play([currentSound])}
+                        disabled={playing || loading}
+                        className="action-btn play"
+                      >
+                        {playing ? 'Playing...' : '▶ Play Layer'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void stop()}
+                        disabled={!playing}
+                        className="action-btn stop"
+                        aria-label="Stop playback"
+                      >
+                        ■
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateLayer(currentSound, true)}
+                        disabled={loading}
+                        className="action-btn regen"
+                      >
+                        <span className={`regen-icon ${loading ? 'spinning' : ''}`} aria-hidden="true">
+                          ↻
+                        </span>
+                        <span>{loading ? 'Redoing...' : 'Redo'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Play all */}
+            {sample.layers.length > 1 && (
+              <button
+                type="button"
+                onClick={() => void play()}
+                disabled={playing}
+                className="play-all-btn"
+              >
+                ▶ Play All Layers Together
+              </button>
+            )}
+
+            {/* Next */}
+            {currentSound && getLayer(currentSound) && (
+              <button type="button" onClick={() => void nextStep()} className="next-btn">
+                {step === 'bass' ? 'Finish & Export →' : 'Continue to Next Layer →'}
+              </button>
+            )}
+          </section>
+        )}
+
+        {/* Step 5: Complete & Export */}
+        {step === 'complete' && sample && (
+          <section className="step-content complete">
+            <h2>Composition Ready</h2>
+            <div className="sample-meta centered">
+              <span className="prompt-preview">"{formatPromptPreview(sample.prompt)}"</span>
+              <span>{sample.key}</span>
+              <span>{sample.bpm} BPM</span>
+              <span>{sample.bars} bars</span>
+            </div>
+
+            <div className="final-layers">
+              {sample.layers.map((layer) => (
+                <div key={layer.id} className="final-layer">
+                  <span className="fl-sound">{layer.sound.toUpperCase()}</span>
+                  <span className="fl-name">{layer.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => openSoundPicker(layer.sound)}
+                    className="fl-patch"
+                  >
+                    {layer.patch_name || currentSounds[layer.sound]?.name || 'Default Sound'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void play([layer.sound])}
+                    disabled={playing}
+                    className="fl-play"
+                    aria-label={`Play ${layer.sound} layer`}
+                  >
+                    ▶
+                  </button>
                 </div>
               ))}
+            </div>
+
+            <div className="final-controls">
+              <button
+                type="button"
+                onClick={() => void play()}
+                disabled={playing || exporting || improving}
+                className="big-btn play"
+              >
+                {playing ? 'Playing...' : '▶ Play All'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void stop()}
+                disabled={!playing}
+                className="big-btn stop"
+                aria-label="Stop playback"
+              >
+                ■ Stop
+              </button>
+            </div>
+
+            {/* Improve Section */}
+            <div className="improve-section">
+              <h3>Refine with AI</h3>
+              <p className="improve-hint">
+                Add notes for any layer to iterate on its musical phrasing and harmony.
+              </p>
+
+              <div className="feedback-inputs">
+                {sample.layers.map((layer) => (
+                  <div key={layer.id} className="feedback-row">
+                    <label htmlFor={`feedback-${layer.sound}`}>
+                      {layer.sound.toUpperCase()}
+                    </label>
+                    <input
+                      id={`feedback-${layer.sound}`}
+                      type="text"
+                      placeholder={`e.g., "make it more ${
+                        layer.sound === 'pad'
+                          ? 'dramatic'
+                          : layer.sound === 'lead'
+                            ? 'melodic'
+                            : 'groovy'
+                      }"`}
+                      value={feedback[layer.sound]}
+                      onChange={(e) =>
+                        setFeedback((prev) => ({
+                          ...prev,
+                          [layer.sound]: e.target.value,
+                        }))
+                      }
+                      disabled={improving}
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleImproveLayers()}
+                disabled={
+                  improving ||
+                  playing ||
+                  !SOUND_CHANNELS.some((ch) => feedback[ch].trim().length > 0)
+                }
+                className="improve-btn"
+              >
+                {improving ? 'Refining Layers...' : 'Apply Feedback'}
+              </button>
+            </div>
+
+            <div className="final-controls">
+              <button
+                type="button"
+                onClick={() => void handleExportAudio()}
+                disabled={exporting || playing || improving}
+                className="big-btn export"
+              >
+                {exporting ? 'Recording WAV...' : '↓ Export WAV'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportMidi()}
+                disabled={exporting || improving}
+                className="big-btn export"
+              >
+                ↓ Export MIDI
+              </button>
             </div>
 
             <button
-              onClick={improveLayers}
-              disabled={improving || playing || !Object.values(feedback).some(f => f.trim())}
-              className="improve-btn"
+              type="button"
+              onClick={() => void handleRestart()}
+              className="restart-btn"
             >
-              {improving ? 'Improving...' : 'Improve'}
+              Start Over
             </button>
-          </div>
+          </section>
+        )}
+      </main>
 
-          <div className="final-controls">
-            <button onClick={exportAudio} disabled={exporting || playing || improving} className="big-btn export">
-              {exporting ? 'Recording...' : '↓ Export WAV'}
-            </button>
-            <button onClick={exportMidi} disabled={exporting || improving} className="big-btn export">↓ Export MIDI</button>
-          </div>
-
-          <button onClick={() => { setSample(null); setStep('setup'); setPrompt(''); setFeedback({ pad: '', lead: '', bass: '' }); }} className="restart-btn">
-            Start Over
-          </button>
-        </section>
-      )}
-
-      {/* Sound Picker */}
+      {/* Sound Browser Modal */}
       {showSoundPicker && (
-        <div className="sound-picker-overlay" onClick={() => setShowSoundPicker(null)}>
-          <div className="sound-picker" onClick={e => e.stopPropagation()}>
+        <div
+          className="sound-picker-overlay"
+          onClick={closeSoundPicker}
+          role="presentation"
+        >
+          <div
+            className="sound-picker"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sound-picker-title"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="sound-picker-header">
-              <div className="sound-picker-title">
-                <span>{showSoundPicker.toUpperCase()} Sound</span>
+              <div className="sound-picker-title-group">
+                <h2 id="sound-picker-title">MONTAGE M Sound Browser</h2>
                 <span className="sound-picker-count">
                   {showFavoritesOnly || showRecentOnly
-                    ? `${visiblePatches.length} sounds`
-                    : patchTotal
-                      ? `${patches.length} of ${patchTotal}`
-                      : `${patches.length} sounds`}
+                    ? `${visiblePatches.length} matching sounds`
+                    : patchTotal !== null
+                      ? `Showing ${patches.length.toLocaleString()} of ${patchTotal.toLocaleString()} sounds`
+                      : `${patches.length.toLocaleString()} sounds`}
                 </span>
               </div>
-              <button onClick={() => setShowSoundPicker(null)}>×</button>
+              <button
+                type="button"
+                className="sound-picker-close"
+                onClick={closeSoundPicker}
+                aria-label="Close sound browser"
+              >
+                ×
+              </button>
             </div>
+
+            <div className="sound-picker-channels" role="tablist" aria-label="Target synth part">
+              {SOUND_CHANNELS.map((ch) => {
+                const assigned = currentSounds[ch]?.name
+                return (
+                  <button
+                    key={ch}
+                    type="button"
+                    role="tab"
+                    aria-selected={showSoundPicker === ch}
+                    className={`channel-tab ${showSoundPicker === ch ? 'active' : ''}`}
+                    onClick={() => setShowSoundPicker(ch)}
+                  >
+                    <span className="channel-tab-name">{ch.toUpperCase()}</span>
+                    <span className="channel-tab-patch">{assigned || 'Default'}</span>
+                  </button>
+                )
+              })}
+            </div>
+
             <div className="sound-picker-controls">
               <div className="sound-picker-search">
-                <span className="sound-picker-icon">🔎</span>
+                <label htmlFor="patch-search-input" className="sr-only">
+                  Search patches
+                </label>
+                <span className="sound-picker-icon" aria-hidden="true">
+                  ⌕
+                </span>
                 <input
+                  id="patch-search-input"
                   type="text"
-                  placeholder="Search by name, category, or vibe"
+                  placeholder="Search by patch name, category, or timbre..."
                   value={patchSearch}
                   onChange={(e) => setPatchSearch(e.target.value)}
                 />
                 {patchSearch && (
-                  <button className="sound-picker-clear" onClick={() => setPatchSearch('')}>×</button>
+                  <button
+                    type="button"
+                    className="sound-picker-clear"
+                    onClick={() => setPatchSearch('')}
+                    aria-label="Clear search"
+                  >
+                    ×
+                  </button>
                 )}
               </div>
+
               <div className="sound-picker-filters">
                 <div className="sound-picker-chips">
-                  {patchCategories.slice(0, 8).map(cat => (
+                  {patchCategories.slice(0, 8).map((cat) => (
                     <button
                       key={cat.id}
+                      type="button"
                       className={`sound-chip ${patchCategory === cat.name ? 'active' : ''}`}
                       onClick={() => {
-                        setPatchCategory(prev => (prev === cat.name ? '' : cat.name))
+                        setPatchCategory((prev) => (prev === cat.name ? '' : cat.name))
                         setPatchSubCategory('')
                       }}
                     >
@@ -834,53 +1394,75 @@ function App() {
                     </button>
                   ))}
                 </div>
-                <select
-                  value={patchCategory}
-                  onChange={(e) => {
-                    setPatchCategory(e.target.value)
-                    setPatchSubCategory('')
-                  }}
-                >
-                  <option value="">All Categories</option>
-                  {patchCategories.map(cat => (
-                    <option key={cat.id} value={cat.name}>{cat.name}</option>
-                  ))}
-                </select>
-                <select
-                  value={patchSubCategory}
-                  onChange={(e) => setPatchSubCategory(e.target.value)}
-                  disabled={!patchSubcategories.length}
-                >
-                  <option value="">All Subcategories</option>
-                  {patchSubcategories.map(sub => (
-                    <option key={sub} value={sub}>{sub}</option>
-                  ))}
-                </select>
-                <button
-                  className="sound-picker-reset"
-                  onClick={() => {
-                    setPatchSearch('')
-                    setPatchCategory('')
-                    setPatchSubCategory('')
-                    setShowFavoritesOnly(false)
-                    setShowRecentOnly(false)
-                    setShowAllSounds(true)
-                  }}
-                >
-                  Reset
-                </button>
+
+                <div className="sound-picker-selects">
+                  <label htmlFor="patch-category-select" className="sr-only">
+                    Category
+                  </label>
+                  <select
+                    id="patch-category-select"
+                    value={patchCategory}
+                    onChange={(e) => {
+                      setPatchCategory(e.target.value)
+                      setPatchSubCategory('')
+                    }}
+                  >
+                    <option value="">All Categories</option>
+                    {patchCategories.map((cat) => (
+                      <option key={cat.id} value={cat.name}>
+                        {cat.name} ({cat.count})
+                      </option>
+                    ))}
+                  </select>
+
+                  <label htmlFor="patch-subcategory-select" className="sr-only">
+                    Subcategory
+                  </label>
+                  <select
+                    id="patch-subcategory-select"
+                    value={patchSubCategory}
+                    onChange={(e) => setPatchSubCategory(e.target.value)}
+                    disabled={!patchSubcategories.length}
+                  >
+                    <option value="">All Subcategories</option>
+                    {patchSubcategories.map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    className="sound-picker-reset"
+                    onClick={() => {
+                      setPatchSearch('')
+                      setPatchCategory('')
+                      setPatchSubCategory('')
+                      setShowFavoritesOnly(false)
+                      setShowRecentOnly(false)
+                      setShowAllSounds(true)
+                    }}
+                  >
+                    Reset
+                  </button>
+                </div>
               </div>
+
               <div className="sound-picker-toggles">
-                <label className="sound-picker-toggle">
+                <label className="sound-picker-toggle" htmlFor="toggle-all-sounds">
                   <input
+                    id="toggle-all-sounds"
                     type="checkbox"
                     checked={showAllSounds}
                     onChange={(e) => setShowAllSounds(e.target.checked)}
                   />
-                  Show all categories
+                  <span>All categories</span>
                 </label>
-                <label className="sound-picker-toggle">
+
+                <label className="sound-picker-toggle" htmlFor="toggle-favorites-only">
                   <input
+                    id="toggle-favorites-only"
                     type="checkbox"
                     checked={showFavoritesOnly}
                     onChange={(e) => {
@@ -888,10 +1470,12 @@ function App() {
                       if (e.target.checked) setShowRecentOnly(false)
                     }}
                   />
-                  Favorites
+                  <span>Favorites ({favoritePatchIds.length})</span>
                 </label>
-                <label className="sound-picker-toggle">
+
+                <label className="sound-picker-toggle" htmlFor="toggle-recent-only">
                   <input
+                    id="toggle-recent-only"
                     type="checkbox"
                     checked={showRecentOnly}
                     onChange={(e) => {
@@ -899,72 +1483,129 @@ function App() {
                       if (e.target.checked) setShowFavoritesOnly(false)
                     }}
                   />
-                  Recent
+                  <span>Recent</span>
+                </label>
+
+                <label htmlFor="patch-sort-select" className="sr-only">
+                  Sort order
                 </label>
                 <select
+                  id="patch-sort-select"
                   className="sound-picker-sort"
                   value={sortMode}
                   onChange={(e) => setSortMode(e.target.value as 'az' | 'category')}
                 >
-                  <option value="az">Sort A-Z</option>
+                  <option value="az">Sort A–Z</option>
                   <option value="category">Sort by Category</option>
                 </select>
               </div>
             </div>
+
+            {previewNotice && (
+              <div className="sound-picker-notice" role="status">
+                {previewNotice}
+              </div>
+            )}
+
+            {patchError && (
+              <div className="sound-picker-error" role="alert">
+                {patchError}
+              </div>
+            )}
+
             {letterIndex.length > 0 && (
-              <div className="sound-picker-letterbar">
-                {letterIndex.map(letter => (
-                  <button key={letter} onClick={() => jumpToLetter(letter)}>
+              <div className="sound-picker-letterbar" aria-label="Jump to letter">
+                {letterIndex.map((letter) => (
+                  <button
+                    key={letter}
+                    type="button"
+                    onClick={() => jumpToLetter(letter)}
+                  >
                     {letter}
                   </button>
                 ))}
               </div>
             )}
+
             <div className="sound-picker-list" ref={soundPickerListRef}>
-              {visiblePatches.length === 0 && !patchLoading && (
-                <div className="sound-picker-empty">No sounds found. Try a broader search.</div>
-              )}
-              {visiblePatches.map((patch) => (
-                <div
-                  key={patch.id}
-                  className={`sound-option ${currentSounds[showSoundPicker]?.id === patch.id ? 'selected' : ''}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => selectPatch(patch)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      selectPatch(patch)
-                    }
-                  }}
-                  data-letter={patch.name.trim().charAt(0).toUpperCase()}
-                >
-                  <span className="sound-option-name">
-                    {patch.name}
-                    <button
-                      className={`sound-favorite ${favoritePatchIds.includes(patch.id) ? 'active' : ''}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        toggleFavorite(patch.id)
-                      }}
-                      aria-label="Favorite"
-                    >
-                      ★
-                    </button>
-                  </span>
-                  <span className="sound-option-meta">
-                    {patch.category}{patch.sub_category ? ` - ${patch.sub_category}` : ''}
-                  </span>
+              {visiblePatches.length === 0 && !patchLoading && !patchError && (
+                <div className="sound-picker-empty">
+                  No sounds match your current filters. Try clearing your search.
                 </div>
-              ))}
+              )}
+
+              {visiblePatches.map((patch) => {
+                const isSelected = currentSounds[showSoundPicker]?.id === patch.id
+                const isFavorite = favoritePatchIds.includes(patch.id)
+                const isPreviewing = previewingPatchId === patch.id
+
+                return (
+                  <div
+                    key={patch.id}
+                    className={`sound-option ${isSelected ? 'selected' : ''}`}
+                    data-letter={patch.name.trim().charAt(0).toUpperCase()}
+                  >
+                    <button
+                      type="button"
+                      className="sound-option-select"
+                      onClick={() => void handleSelectPatch(patch)}
+                    >
+                      <span className="sound-option-name">{patch.name}</span>
+                      <span className="sound-option-meta">
+                        {patch.category}
+                        {patch.sub_category ? ` · ${patch.sub_category}` : ''}
+                      </span>
+                    </button>
+
+                    <div className="sound-option-actions">
+                      <button
+                        type="button"
+                        className={`sound-preview-btn ${isPreviewing ? 'active' : ''}`}
+                        onClick={() => void handlePreviewPatch(patch)}
+                        disabled={previewingPatchId !== null}
+                        aria-label={`Preview ${patch.name}`}
+                        title={
+                          midiConnected
+                            ? `Audition ${patch.name} on MONTAGE M`
+                            : 'Audition patch (requires MONTAGE M MIDI)'
+                        }
+                      >
+                        {isPreviewing ? '…' : '▶'}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`sound-favorite ${isFavorite ? 'active' : ''}`}
+                        onClick={() => toggleFavorite(patch.id)}
+                        aria-pressed={isFavorite}
+                        aria-label={
+                          isFavorite
+                            ? `Remove ${patch.name} from favorites`
+                            : `Add ${patch.name} to favorites`
+                        }
+                      >
+                        ★
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
             </div>
+
             <div className="sound-picker-footer">
               <button
+                type="button"
                 className="sound-picker-load"
                 onClick={loadMorePatches}
-                disabled={patchLoading || (patchTotal !== null && patches.length >= patchTotal)}
+                disabled={
+                  patchLoading || (patchTotal !== null && patches.length >= patchTotal)
+                }
               >
-                {patchLoading ? 'Loading...' : patchTotal !== null && patches.length >= patchTotal ? 'All loaded' : 'Load more'}
+                {patchLoading
+                  ? 'Loading sounds...'
+                  : patchTotal !== null && patches.length >= patchTotal
+                    ? `All ${patchTotal.toLocaleString()} sounds loaded`
+                    : 'Load more sounds'}
               </button>
             </div>
           </div>

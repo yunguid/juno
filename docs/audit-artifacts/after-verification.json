@@ -1,0 +1,124 @@
+{
+  "audio_after": {
+    "hardware_audio_select_without_montage": null,
+    "status_device_without_montage": null,
+    "note_to_midi_Dbb4": 60,
+    "note_to_midi_lowercase_c4": 60,
+    "patches_total": 3487,
+    "patches_returned_sample": 5,
+    "pad_choir_count": 425,
+    "drum_perc_count": 206,
+    "midi_export": {
+      "bytes": 406,
+      "tracks": 4,
+      "control_changes_emitted": 9,
+      "note_on_count": 29,
+      "note_off_count": 29,
+      "balanced": true
+    }
+  },
+  "web_after": {
+    "label": "after",
+    "url": "http://127.0.0.1:18201",
+    "console_messages": [],
+    "console_errors": [],
+    "page_errors": [],
+    "failed_requests": [],
+    "http_errors": [],
+    "api_checks": {
+      "/api/health": {
+        "status": 200,
+        "sample": {
+          "status": "ok",
+          "midi_connected": false,
+          "midi_ports": [],
+          "audio_device": null,
+          "audio_capturing": false,
+          "rtc_available": true,
+          "llm_provider": "anthropic",
+          "llm_model": "claude-sonnet-4-5-20250929"
+        }
+      },
+      "/api/llm/config": {
+        "status": 200,
+        "sample": {
+          "provider": "anthropic",
+          "model": "claude-sonnet-4-5-20250929",
+          "available_providers": [
+            "anthropic",
+            "openai"
+          ],
+          "available_models": {
+            "anthropic": [
+              "claude-sonnet-4-5-20250929",
+              "claude-opus-4-5-20251101",
+              "claude-haiku-4-5-20251001"
+            ],
+            "openai": [
+              "gpt-5.2-2025-12-11",
+              "gpt-4.1",
+              "gpt-4.1-mini",
+              "gpt-4o",
+              "o3",
+              "o4-mini"
+            ]
+          },
+          "default_models": {
+            "anthropic": "claude-sonnet-4-5-20250929",
+            "openai": "gpt-5.2-2025-12-11"
+          }
+        }
+      },
+      "/api/sounds/current": {
+        "status": 200,
+        "sample": {
+          "bass": null,
+          "pad": null,
+          "lead": null
+        }
+      },
+      "/api/patches?sound_type=pad&limit=5": {
+        "status": 200,
+        "sample": {
+          "total": 1124,
+          "returned": 5,
+          "pad_choir_count": 425
+        }
+      }
+    },
+    "ui_interactions": [
+      "clicked Blade Runner vibe preset",
+      "opened Sounds browser dialog",
+      "load more: 0 -> 0 rows (held steady)"
+    ],
+    "screenshots": [
+      "/Users/luke/.gemini/antigravity/brain/2174822d-c7b8-4481-92b7-0dfe13b8c2c9/after_juno_ui.png",
+      "/Users/luke/.gemini/antigravity/brain/2174822d-c7b8-4481-92b7-0dfe13b8c2c9/after_juno_sound_browser.png"
+    ],
+    "page_title": "Juno | AI Synth Composer",
+    "visible_buttons": [
+      "Sounds\n3,487",
+      "\u2699",
+      "AI\nanthropic \u00b7 claude-sonnet-4-5-20250929",
+      "1\nDescribe",
+      "2\nChords",
+      "3\nMelody",
+      "4\nBass",
+      "5\nExport",
+      "Blade Runner Brass\nCinematic swells & analog lead\nC minor \u00b7 86 BPM \u00b7 8 bars",
+      "Midnight Neo-Soul\nWarm Rhodes chords & pocket groove\nEb major \u00b7 84 BPM \u00b7 4 bars",
+      "Warm Lo-Fi Tape\nNostalgic detuned chords & mellow bass\nF minor \u00b7 76 BPM \u00b7 4 bars",
+      "Deep Analog Pulse\nDriving Berlin-school electronica\nA minor \u00b7 118 BPM \u00b7 8 bars",
+      "Start Creating"
+    ],
+    "sound_dialog_aria": {
+      "present": true,
+      "aria_modal": "true"
+    },
+    "load_more_check": {
+      "before_rows": 0,
+      "after_rows_600ms": 0
+    },
+    "escape_closed_dialog": true
+  }
+}
